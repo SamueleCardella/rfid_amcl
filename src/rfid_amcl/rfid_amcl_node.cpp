@@ -25,6 +25,7 @@ RfidAmclNode::RfidAmclNode() : Node("rfid_amcl") {
     this->declare_parameter<std::string>("tag_array_topic", "/rfid_tags");
     this->declare_parameter<std::string>("set_initial_pose_topic", "/initialpose");
     this->declare_parameter<bool>("debug", false);
+    this->declare_parameter<bool>("pub_odom_filtered", false);
 
     // Get parameters
     double covx = this->get_parameter("covx").as_double();
@@ -60,6 +61,7 @@ RfidAmclNode::RfidAmclNode() : Node("rfid_amcl") {
     std::string tag_array_topic = this->get_parameter("tag_array_topic").as_string();
     std::string set_initial_pose_topic = this->get_parameter("set_initial_pose_topic").as_string();
     m_debug = this->get_parameter("debug").as_bool();
+    m_pubOdomFiltered = this->get_parameter("pub_odom_filtered").as_bool();
 
     // Create subscribers
     m_odometrySub = this->create_subscription<nav_msgs::msg::Odometry>(
@@ -69,6 +71,7 @@ RfidAmclNode::RfidAmclNode() : Node("rfid_amcl") {
     m_initialPoseSub = this->create_subscription<geometry_msgs::msg::PoseWithCovarianceStamped>(
         set_initial_pose_topic, 10, std::bind(&RfidAmclNode::initialPoseCallback, this, std::placeholders::_1));
     m_particlesPub = this->create_publisher<visualization_msgs::msg::MarkerArray>("rfid_amcl/particles", 10);
+    m_odomFilteredPub = this->create_publisher<nav_msgs::msg::Odometry>("/odom/filtered", 10);
     
     m_particleFilter.init(min_particles, 
                           max_particles, 
@@ -101,6 +104,17 @@ void RfidAmclNode::step() {
     if(m_debug) {
         publishParticles(m_particleFilter.getParticles());
     }
+    if(m_pubOdomFiltered) {
+        nav_msgs::msg::Odometry odomFiltered;
+        odomFiltered.header.stamp = this->get_clock()->now();
+        odomFiltered.header.frame_id = "map";
+        odomFiltered.child_frame_id = "base_footprint";
+        odomFiltered.pose.pose = mapPose;
+        odomFiltered.twist.twist.linear.x = 0.0; // Placeholder for linear velocity
+        odomFiltered.twist.twist.linear.y = 0.0; // Placeholder for linear velocity
+        odomFiltered.twist.twist.angular.z = 0.0; // Placeholder for angular velocity
+        m_odomFilteredPub->publish(odomFiltered);
+    }
     publishTf(mapPose);
 }
 
@@ -122,7 +136,7 @@ void RfidAmclNode::publishTf(geometry_msgs::msg::Pose mapPose) {
     // Get the current transform from odom to base_link
     m_currentMapToBl->header.stamp = this->get_clock()->now();
     m_currentMapToBl->header.frame_id = "map";
-    m_currentMapToBl->child_frame_id = "base_link";
+    m_currentMapToBl->child_frame_id = "base_footprint";
     m_currentMapToBl->transform.translation.x = mapPose.position.x;
     m_currentMapToBl->transform.translation.y = mapPose.position.y;
     m_currentMapToBl->transform.translation.z = mapPose.position.z;
@@ -134,7 +148,7 @@ void RfidAmclNode::publishTf(geometry_msgs::msg::Pose mapPose) {
 
     geometry_msgs::msg::TransformStamped odom_to_base_link;
     try {
-        odom_to_base_link = m_tfBuffer->lookupTransform("odom", "base_link", tf2::TimePointZero);
+        odom_to_base_link = m_tfBuffer->lookupTransform("odom", "base_footprint", tf2::TimePointZero);
     } catch (tf2::TransformException &ex) {
         RCLCPP_WARN(this->get_logger(), "Could not transform 'odom' to 'base_link': %s", ex.what());
         return;

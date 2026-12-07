@@ -2,6 +2,7 @@
   ros__parameters:
     use_sim_time: true
     debug: true
+    pub_odom_filtered: true
     tag_array_topic: /rfid/tag_array
     covx: 0.04
     covy: 0.04
@@ -84,6 +85,5 @@
 /map_server:
   ros__parameters:
     use_sim_time: True
-    # Overridden in launch by the "map" launch configuration or provided default value.
-    # To use in yaml, remove the default "map" value in the tb3_simulation_launch.py file & provide full path to map below.
-    yaml_filename: "/home/ws/src/data/worlds/0/map.yaml"
+    # yaml_filename is set by the launch files through the "map" argument
+    # (default: <ws>/src/data/worlds/0/map.yaml).

@@ -29,6 +29,7 @@ private:
     rclcpp::Subscription<rfid_msgs::msg::TagArray>::SharedPtr m_tagArraySub;
     rclcpp::Subscription<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr m_initialPoseSub;
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr m_particlesPub;
+    rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr m_odomFilteredPub;
 
     // TF2 members
     std::shared_ptr<tf2_ros::Buffer> m_tfBuffer;
@@ -37,6 +38,7 @@ private:
     std::shared_ptr<geometry_msgs::msg::TransformStamped> m_currentMapToBl;
 
     bool m_debug;
+    bool m_pubOdomFiltered;
 
 
     // Callback functions
