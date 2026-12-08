@@ -1,136 +1,92 @@
 #include "rfid_amcl/particle.h"
-#include <iostream>
+#include <cmath>
 
-Particle::Particle(RfidTagsInfo* tagsInfo) {
-    m_tagsInfo = tagsInfo;
-    m_likelihood = 0.0;
+void Particle::reset(double newX, double newY, double newYaw, size_t numTags) {
+    x = newX;
+    y = newY;
+    yaw = wrapAngle(newYaw);
+    logWeight = 0.0;
+    tags.assign(numTags, TagPhaseState());
 }
 
-void Particle::spawnPc(const geometry_msgs::msg::Pose& startingPose, 
-                       const double& covx, 
-                       const double& covy, 
-                       const double& cova) {
-    std::random_device rd;
-    std::mt19937 gen(rd());
-    std::normal_distribution<> d_x(0, covx);
-    std::normal_distribution<> d_y(0, covy);
-    std::normal_distribution<> d_yaw(0, cova);
-                    
-    m_startingPose = startingPose;
-    m_startingPose.position.x += d_x(gen);
-    m_startingPose.position.y += d_y(gen);
-    double siny = 2.0 * (m_startingPose.orientation.w * m_startingPose.orientation.z);
-    double cosy = 1.0 - 2.0 * (m_startingPose.orientation.z * m_startingPose.orientation.z);
-    double startingYaw = std::atan2(siny, cosy);
-    double newYaw = startingYaw + d_yaw(gen);
-    m_startingPose.orientation.w = std::cos(newYaw / 2.0);
-    m_startingPose.orientation.z = std::sin(newYaw / 2.0);
-    m_currentPose = m_startingPose;
+double Particle::distanceFromTag(const TagPosition& tag, const RfidTagsInfo& tagsInfo) const {
+    double c = std::cos(yaw);
+    double s = std::sin(yaw);
+    double ax = x + c * tagsInfo.getAntennaX() - s * tagsInfo.getAntennaY();
+    double ay = y + s * tagsInfo.getAntennaX() + c * tagsInfo.getAntennaY();
+    double dx = ax - tag.x;
+    double dy = ay - tag.y;
+    double dz = tagsInfo.getAntennaZ() - tag.z;
+    return std::sqrt(dx * dx + dy * dy + dz * dz);
 }
 
-void Particle::updatePcState(const std::vector<RfidTagPhase>& measuredPhase) {
-    for(auto it = m_pcPhasors.begin(); it != m_pcPhasors.end(); ) {
-        bool tagIdFound = false;
-        for(size_t i = 0; i < measuredPhase.size(); i++) {
-            if(measuredPhase[i].id == it->first) {
-                tagIdFound = true;
-                break;
-            }
-        }
-        if(!tagIdFound) {
-            // If the tag is not in the measured phases, we can remove it
-            it = m_pcPhasors.erase(it);
-        } else {
-            ++it;
-        }
+double logBesselI0(double x) {
+    // Abramowitz & Stegun 9.8.1 and 9.8.2, relative error below 2e-7
+    x = std::fabs(x);
+    if(x <= 3.75) {
+        double t = (x / 3.75) * (x / 3.75);
+        return std::log(1.0 + t * (3.5156229 + t * (3.0899424 + t * (1.2067492
+                        + t * (0.2659732 + t * (0.0360768 + t * 0.0045813))))));
     }
-    for(size_t i = 0; i < measuredPhase.size(); i++) {   
-        geometry_msgs::msg::PoseStamped tagPose;
-        if(!m_tagsInfo->getTagPoseFromId(measuredPhase[i].id, tagPose))  {
-            //check if tag is in the known tag map
-            continue;
-        }
-        if(m_pcPhasors.find(measuredPhase[i].id) == m_pcPhasors.end()) {
-            Phasor newPhasor;
-            newPhasor.initialPhaseMeasured = measuredPhase[i].phaseMeasured;
-            double distanceFromTag = sqrt(pow(m_currentPose.position.x - tagPose.pose.position.x, 2) + 
-                                          pow(m_currentPose.position.y - tagPose.pose.position.y, 2));
-            newPhasor.initialPhaseComputed = 4 * M_PI * distanceFromTag / 0.34;
-            newPhasor.measuredPhasor.push_back(1.0);
-            newPhasor.computedPhasor.push_back(1.0);
-            m_pcPhasors[measuredPhase[i].id] = newPhasor;
-            continue;
-        }
-        else {
-            double distanceFromTag = sqrt(pow(m_currentPose.position.x - tagPose.pose.position.x, 2) + 
-                                          pow(m_currentPose.position.y - tagPose.pose.position.y, 2));
-            double deltaPhiMeasured = measuredPhase[i].phaseMeasured - m_pcPhasors[measuredPhase[i].id].initialPhaseMeasured;
-            double deltaPhiComputed = 4 * M_PI * distanceFromTag / 0.34 - m_pcPhasors[measuredPhase[i].id].initialPhaseComputed;
-            m_pcPhasors[measuredPhase[i].id].measuredPhasor.push_back(std::exp(std::complex<double>(0, -deltaPhiMeasured)));
-            m_pcPhasors[measuredPhase[i].id].computedPhasor.push_back(std::exp(std::complex<double>(0, -deltaPhiComputed)));
-            //TODO: calcolare C utilizzando la moltiplicazione scalare tra fasori
-            computeLikelihood();
-        }
-    }
+    double t = 3.75 / x;
+    double poly = 0.39894228 + t * (0.01328592 + t * (0.00225319 + t * (-0.00157565
+                  + t * (0.00916281 + t * (-0.02057706 + t * (0.02635537
+                  + t * (-0.01647633 + t * 0.00392377)))))));
+    return x - 0.5 * std::log(x) + std::log(poly);
 }
 
-void Particle::computeLikelihood() {
-    double totalC = 0.0;
-    int numberOfValidC = 0;
-    for (auto& phasorPair : m_pcPhasors) {
-        auto& phasor = phasorPair.second;
-
-        // Retrieve the last computed C value or initialize it to 0
-        if ((phasor.measuredPhasor.size() < 2) || 
-            (phasor.computedPhasor.size() < 2)) {
-            phasor.C = 0.0;
-            continue;
+Particle::IntegrateResult Particle::integrate(const std::vector<TagReading>& readings,
+                                              const RfidTagsInfo& tagsInfo,
+                                              double arc,
+                                              double kappa,
+                                              double memoryLength) {
+    const double phaseScale = 4.0 * M_PI / tagsInfo.getWavelength();
+    IntegrateResult result;
+    for(const auto& reading : readings) {
+        TagPhaseState& state = tags[reading.index];
+        double predicted = phaseScale * distanceFromTag(tagsInfo.getTag(reading.index), tagsInfo);
+        std::complex<double> z = std::polar(1.0, reading.phase - predicted);
+        if(state.W > 0.0 && memoryLength > 0.0) {
+            double decay = std::exp(-(arc - state.lastArc) / memoryLength);
+            state.S *= decay;
+            state.W *= decay;
         }
-
-        // Compute the scalar product incrementally
-        std::complex<double> newMeasured = phasor.measuredPhasor.back();
-        std::complex<double> newComputed = phasor.computedPhasor.back();
-
-        phasor.scalarProduct += std::conj(newMeasured) * newComputed;
-
-        // Update the norms incrementally
-        phasor.measuredNorm += std::norm(newMeasured);
-        phasor.computedNorm += std::norm(newComputed);
-
-        // Compute the new value of C
-        if (phasor.measuredNorm > 0 && 
-            phasor.computedNorm > 0) {
-            // double alpha = 0.5;
-            double alpha = 0.0;
-            double newC = std::abs(phasor.scalarProduct) / std::sqrt(phasor.measuredNorm * phasor.computedNorm);
-            phasor.C = alpha *phasor.C + (1 - alpha) * newC;
-            numberOfValidC ++;
-            totalC += phasor.C;
-        } 
-        else {
-            phasor.C = 0.0;
+        bool established = state.W >= kEstablishedSamples;
+        double logBefore = logBesselI0(kappa * std::abs(state.S));
+        state.S += z;
+        state.W += 1.0;
+        state.lastArc = arc;
+        double delta = logBesselI0(kappa * std::abs(state.S)) - logBefore - kappa;
+        result.deltaLog += delta;
+        if(established) {
+            result.informativeLog += delta;
+            result.informative++;
         }
     }
-    if(numberOfValidC > 0) {
-        m_likelihood = totalC / numberOfValidC;
-    }
+    return result;
 }
 
-void Particle::updatePcPose(const geometry_msgs::msg::Pose& poseUpdate) {
-    // Rotate poseUpdate by the orientation of m_currentPose
-    double sinYaw = 2.0 * (m_currentPose.orientation.w * m_currentPose.orientation.z);
-    double cosYaw = 1.0 - 2.0 * (m_currentPose.orientation.z * m_currentPose.orientation.z);
-    double yaw = std::atan2(sinYaw, cosYaw);
+double Particle::tagC(size_t index) const {
+    const TagPhaseState& state = tags[index];
+    return state.W >= 2.0 ? std::abs(state.S) / state.W : 0.0;
+}
 
-    double rotatedX = poseUpdate.position.x * std::cos(yaw) - poseUpdate.position.y * std::sin(yaw);
-    double rotatedY = poseUpdate.position.x * std::sin(yaw) + poseUpdate.position.y * std::cos(yaw);
+double Particle::meanC() const {
+    double total = 0.0;
+    int count = 0;
+    for(size_t i = 0; i < tags.size(); i++) {
+        if(tags[i].W >= 2.0) {
+            total += tagC(i);
+            count++;
+        }
+    }
+    return count > 0 ? total / count : 0.0;
+}
 
-    // Update the current pose
-    m_currentPose.position.x += rotatedX;
-    m_currentPose.position.y += rotatedY;
-
-    double deltaYaw = 2.0 * std::atan2(poseUpdate.orientation.z, poseUpdate.orientation.w);
-    double newYaw = yaw + deltaYaw;
-    m_currentPose.orientation.w = std::cos(newYaw / 2.0);
-    m_currentPose.orientation.z = std::sin(newYaw / 2.0);
+geometry_msgs::msg::Pose Particle::getCurrentPose() const {
+    geometry_msgs::msg::Pose pose;
+    pose.position.x = x;
+    pose.position.y = y;
+    setPlanarYaw(pose, yaw);
+    return pose;
 }

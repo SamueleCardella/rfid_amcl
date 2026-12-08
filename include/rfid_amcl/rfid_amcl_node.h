@@ -7,18 +7,12 @@
 #include "visualization_msgs/msg/marker_array.hpp"
 #include "rfid_msgs/msg/tag_array.hpp"
 #include "particle_filter.h"
-// #include "tf2/exceptions.h"
-#include "tf2_ros/buffer.h"
-#include "tf2_ros/transform_listener.h"
+#include "output_smoother.h"
 #include "tf2_ros/transform_broadcaster.h"
 
 class RfidAmclNode : public rclcpp::Node {
 public:
-    // Constructor
     RfidAmclNode();
-
-
-    // ~RfidAmclNode();
 
 private:
     // Particle filter
@@ -31,27 +25,26 @@ private:
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr m_particlesPub;
     rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr m_odomFilteredPub;
 
-    // TF2 members
-    std::shared_ptr<tf2_ros::Buffer> m_tfBuffer;
-    std::shared_ptr<tf2_ros::TransformListener> m_tfListener;
     std::shared_ptr<tf2_ros::TransformBroadcaster> m_tfBroadcaster;
-    std::shared_ptr<geometry_msgs::msg::TransformStamped> m_currentMapToBl;
+
+    // Continuous output: rate-limited map -> odom correction
+    OutputSmoother m_smoother;
+    rclcpp::Time m_lastStepTime;
+    bool m_haveLastStep = false;
+    bool m_smoothOutput = true;
 
     bool m_debug;
     bool m_pubOdomFiltered;
-
 
     // Callback functions
     void odometryCallback(const nav_msgs::msg::Odometry::SharedPtr msg);
     void tagArrayCallback(const rfid_msgs::msg::TagArray::SharedPtr msg);
     void initialPoseCallback(const geometry_msgs::msg::PoseWithCovarianceStamped::SharedPtr msg);
 
-    void publishParticles(std::vector<Particle>& particles);
+    void publishParticles();
 
     void step();
-    void publishTf(geometry_msgs::msg::Pose);
-    // Example member function
-    void example_function();
+    void publishTf(const Pose2D& mapToOdom);
 };
 
 #endif // RFID_AMCL_NODE_H

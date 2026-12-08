@@ -1,0 +1,1192 @@
+diff -ruN phase3_sequential/CMakeLists.txt phase5_final/CMakeLists.txt
+--- phase3_sequential/CMakeLists.txt	2026-12-08 15:28:14.038395574 +0100
++++ phase5_final/CMakeLists.txt	2026-12-08 16:17:31.656187862 +0100
+@@ -28,6 +28,7 @@
+   src/rfid_amcl/differential_motion_model.cpp
+   src/rfid_amcl/particle_filter.cpp
+   src/rfid_amcl/particle.cpp
++  src/rfid_amcl/output_smoother.cpp
+ )
+ ament_target_dependencies(rfid_amcl_filter
+                           geometry_msgs
+diff -ruN phase3_sequential/include/rfid_amcl/base_motion_model.h phase5_final/include/rfid_amcl/base_motion_model.h
+--- phase3_sequential/include/rfid_amcl/base_motion_model.h	2026-12-08 15:28:14.038042699 +0100
++++ phase5_final/include/rfid_amcl/base_motion_model.h	2026-12-08 16:17:31.656022149 +0100
+@@ -1,6 +1,7 @@
+ #pragma once 
+ 
+ #include "nav_msgs/msg/odometry.hpp"
++#include "pose_utils.h"
+ #include <memory>
+ 
+ // Robot displacement since the last applied odometry pose, in the frame of
+@@ -14,6 +15,7 @@
+ class BaseMotionModel {
+ protected:
+     OdomIncrement m_increment;
++    Pose2D m_appliedOdom;               // odometry pose the particles were last moved to
+     double m_currentTime = 0.0;
+     double m_travelledDistance = 0.0;   // translation since the last reset [m]
+     bool m_initialized = false;
+@@ -34,6 +36,10 @@
+         return m_increment;
+     }
+ 
++    const Pose2D& getAppliedOdomPose() const {
++        return m_appliedOdom;
++    }
++
+     double getTravelledDistance() const {
+         return m_travelledDistance;
+     }
+diff -ruN phase3_sequential/include/rfid_amcl/output_smoother.h phase5_final/include/rfid_amcl/output_smoother.h
+--- phase3_sequential/include/rfid_amcl/output_smoother.h	1970-01-01 01:00:00.000000000 +0100
++++ phase5_final/include/rfid_amcl/output_smoother.h	2026-12-08 16:17:31.656069934 +0100
+@@ -0,0 +1,45 @@
++#pragma once
++#include "pose_utils.h"
++
++struct OutputSmootherConfig {
++    double maxCorrectionLin = 0.1;  // [m/s]
++    double maxCorrectionAng = 0.1;  // [rad/s]
++    double snapDistance = 0.5;      // [m]
++    double snapMaxStd = 0.15;       // [m]
++};
++
++// Turns the filter estimate into a continuous map -> odom transform.
++//
++// The robot moves in the map with its odometry; the filter only corrects the
++// map -> odom offset, and the correction is rate limited at the robot
++// position: at most maxCorrectionLin [m/s] and maxCorrectionAng [rad/s], none
++// while the robot is stopped. A large disagreement with a confident estimate
++// (a real relocalization) is applied at once.
++class OutputSmoother {
++public:
++    using Config = OutputSmootherConfig;
++
++    explicit OutputSmoother(const Config& config = Config()) : m_config(config) {}
++
++    // The next update takes the estimate as it is (after /initialpose)
++    void reset() { m_valid = false; }
++
++    bool isValid() const { return m_valid; }
++
++    // estimate: filter pose in map; odomAtEstimate: odometry pose the
++    // particles were last moved to; dt: time since the last update;
++    // estimateStd: position standard deviation of the estimate.
++    // Returns the map -> odom transform to publish.
++    const Pose2D& update(const Pose2D& estimate, const Pose2D& odomAtEstimate,
++                         double dt, bool stationary, double estimateStd);
++
++    const Pose2D& mapToOdom() const { return m_mapToOdom; }
++
++    unsigned int snaps() const { return m_snaps; }
++
++private:
++    Config m_config;
++    Pose2D m_mapToOdom;
++    bool m_valid = false;
++    unsigned int m_snaps = 0;
++};
+diff -ruN phase3_sequential/include/rfid_amcl/particle_filter.h phase5_final/include/rfid_amcl/particle_filter.h
+--- phase3_sequential/include/rfid_amcl/particle_filter.h	2026-12-08 15:28:14.038257816 +0100
++++ phase5_final/include/rfid_amcl/particle_filter.h	2026-12-08 16:17:31.656125134 +0100
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "geometry_msgs/msg/pose.hpp"
++#include "geometry_msgs/msg/pose_with_covariance.hpp"
+ #include "nav_msgs/msg/odometry.hpp"
+ #include "rfid_msgs/msg/tag_array.hpp"
+ #include "base_motion_model.h"
+@@ -16,12 +17,22 @@
+     int minParticles = 300;
+     int maxParticles = 3000;
+ 
+-    // Initial cloud around /initialpose
++    // Initial cloud around /initialpose: the standard deviations of its
++    // covariance (if useInitialPoseCovariance), but never less than these
+     double initSigmaXY = 0.05;      // [m]
+     double initSigmaYaw = 0.05;     // [rad]
++    bool useInitialPoseCovariance = true;
+ 
+     // Measurement model
+     double phaseSigma = 0.3;        // effective phase noise [rad], kappa = 1/sigma^2
++    // Add to phaseSigma the phase error due to the spacing of the particles,
++    // so the weights stay soft while the cloud is wide (no early collapse on
++    // a wrong phase mode) and reach 1/phaseSigma^2 once it has converged
++    bool adaptiveKappa = true;
++    // Over the first metres after start() the concentration grows linearly
++    // from 0 to its value: the first resamplings, decided on a short phase
++    // history, cannot lock the cloud on a wrong phase cycle (0 disables)
++    double kappaWarmupDistance = 2.0;   // [m]
+     double memoryLength = 2.0;      // phase history fades over this distance [m]
+     double rfidSyncTolerance = 0.05;// max time between a reading and the last odometry [s]
+ 
+@@ -34,8 +45,10 @@
+     double alpha3 = 2e-4;
+     double alpha4 = 1e-5;
+ 
+-    // Resampling when the effective sample size drops below this fraction
++    // Resampling when the effective sample size drops below this fraction,
++    // and the robot travelled at least resampleMinDistance since the last one
+     double resampleNeffRatio = 0.5;
++    double resampleMinDistance = 0.0;   // [m]
+     // KLD-sampling: bound on the KL error, upper standard normal quantile
+     // (2.33 = 99%) and histogram bins
+     double kldErr = 0.05;
+@@ -43,6 +56,16 @@
+     double binSizeXY = 0.1;         // [m]
+     double binSizeYaw = 0.1745;     // [rad], 10 degrees
+ 
++    // Recovery (augmented MCL): two moving averages of the measurement
++    // likelihood; when the fast one drops below the slow one, a fraction
++    // 1 - fast/slow of the resampled particles (at most maxInjectionRatio) is
++    // drawn uniformly in a disc around the estimate
++    double recoveryAlphaSlow = 0.001;
++    double recoveryAlphaFast = 0.1;
++    double maxInjectionRatio = 0.0;     // off: see the parameter file
++    double injectionRadius = 1.5;   // [m]
++    double injectionYawSigma = 0.2; // [rad]
++
+     unsigned int randomSeed = 0;    // 0 draws a random seed
+ 
+     double stationaryLinVel = 0.01; // [m/s]
+@@ -54,8 +77,12 @@
+     size_t particles = 0;
+     double neff = 0.0;
+     double bestC = 0.0;             // mean C of the heaviest particle
++    double kappa = 0.0;             // concentration used at the last update
+     size_t clusters = 0;
+     size_t resamples = 0;
++    size_t injected = 0;            // particles injected since start
++    double wSlow = 0.0;
++    double wFast = 0.0;
+     bool stationary = true;
+ };
+ 
+@@ -68,13 +95,18 @@
+     std::shared_ptr<nav_msgs::msg::Odometry> m_currentOdom;
+     std::unique_ptr<BaseMotionModel> m_motionModel;
+     std::mt19937 m_gen;
+-    double m_kappa;
++    double m_kappa;                 // 1/phaseSigma^2
++    double m_kappaUsed;             // after the resolution correction
+ 
+     geometry_msgs::msg::Pose m_estimate;
+     std::array<double, 9> m_covariance;    // x, y, yaw row-major
+     size_t m_bestIndex;
+     size_t m_clusters;
+     size_t m_resamples;
++    double m_lastResampleArc;
++    size_t m_injected;
++    double m_wSlow;
++    double m_wFast;
+ 
+     void moveParticles(const OdomIncrement& increment);
+ 
+@@ -83,6 +115,13 @@
+ 
+     void resample(const std::vector<double>& weights);
+ 
++    // Update the moving averages with the mean likelihood of one reading of
++    // a tag with an established history
++    void updateRecovery(const std::vector<double>& priorWeights,
++                        const std::vector<Particle::IntegrateResult>& results);
++
++    Particle randomParticleNearEstimate();
++
+     // KLD-sampling bound for k occupied bins
+     size_t kldParticleCount(size_t occupiedBins) const;
+ 
+@@ -92,6 +131,9 @@
+ 
+     void computeEstimate();
+ 
++    // Concentration for the next update, given the spread of the cloud
++    double effectiveKappa(const std::vector<double>& weights) const;
++
+ public:
+ 
+     ParticleFilter();
+@@ -102,6 +144,11 @@
+ 
+     void rfidUpdate(const std::shared_ptr<rfid_msgs::msg::TagArray>& measuredPhases);
+ 
++    // Spread the particles with the standard deviations of the covariance
++    // (x, y, yaw), bounded below by the configured initial sigmas
++    void start(const geometry_msgs::msg::PoseWithCovariance& initialPose);
++
++    // Same, with the configured initial sigmas only
+     void start(const geometry_msgs::msg::Pose& initialPose);
+ 
+     void stop();
+@@ -110,6 +157,12 @@
+ 
+     bool isStationary() const { return m_motionModel->isStationary(); }
+ 
++    // Last odometry message received since start(), null before the first
++    std::shared_ptr<const nav_msgs::msg::Odometry> getLastOdom() const { return m_currentOdom; }
++
++    // Odometry pose the particles (and so the estimate) were last moved to
++    const Pose2D& getOdomAtEstimate() const { return m_motionModel->getAppliedOdomPose(); }
++
+     // Weighted mean of the heaviest cluster of particles
+     geometry_msgs::msg::Pose getBestParticlePose();
+ 
+diff -ruN phase3_sequential/include/rfid_amcl/particle.h phase5_final/include/rfid_amcl/particle.h
+--- phase3_sequential/include/rfid_amcl/particle.h	2026-12-08 15:28:14.037808175 +0100
++++ phase5_final/include/rfid_amcl/particle.h	2026-12-08 16:17:31.655948867 +0100
+@@ -20,6 +20,9 @@
+     double lastArc = 0.0;   // filter arc length at the last sample [m]
+ };
+ 
++// log of the modified Bessel function of the first kind I0, stable for large x
++double logBesselI0(double x);
++
+ class Particle {
+ public:
+     double x = 0.0;
+@@ -34,17 +37,29 @@
+     void reset(double x, double y, double yaw, size_t numTags);
+ 
+     // Add the readings to the phase history and return the log-likelihood
+-    // increment of this particle, sum over the readings of
+-    //     kappa * (|S + z| - |S| - 1),  z = exp(j (phi_meas - phi_pred))
+-    // which lies in [-2 kappa, 0]: 0 for a reading coherent with the history
+-    // (or for the first reading of a tag, which carries no information because
+-    // the phase offset is unknown), negative otherwise. Summed over a history
+-    // it gives kappa * W * (C - 1), the log of the window likelihood.
+-    double integrate(const std::vector<TagReading>& readings,
+-                     const RfidTagsInfo& tagsInfo,
+-                     double arc,
+-                     double kappa,
+-                     double memoryLength);
++    // increment of this particle. With von Mises phase noise of concentration
++    // kappa and an unknown, uniformly distributed tag offset phi0, the
++    // marginal likelihood of a history is proportional to I0(kappa |S|), so
++    // each reading adds
++    //     log I0(kappa |S_new|) - log I0(kappa |S_old|) - kappa
++    // (shifted so that a perfectly coherent long history adds about 0).
++    // The first reading of a tag adds the constant log I0(kappa) - kappa:
++    // the same for every particle, but a particle injected without history
++    // does not get it for free. Summed over a history the increments give
++    // about kappa * W * (C - 1), the log of the window likelihood.
++    struct IntegrateResult {
++        double deltaLog = 0.0;          // increment over all readings
++        double informativeLog = 0.0;    // increment over readings of tags
++        int informative = 0;            // with an established history
++    };
++    IntegrateResult integrate(const std::vector<TagReading>& readings,
++                              const RfidTagsInfo& tagsInfo,
++                              double arc,
++                              double kappa,
++                              double memoryLength);
++
++    // A tag history counts as established from this many (faded) samples
++    static constexpr double kEstablishedSamples = 3.0;
+ 
+     // Phase-coherence index C of one tag (0 if fewer than two samples)
+     double tagC(size_t index) const;
+diff -ruN phase3_sequential/include/rfid_amcl/pose_utils.h phase5_final/include/rfid_amcl/pose_utils.h
+--- phase3_sequential/include/rfid_amcl/pose_utils.h	2026-12-08 15:28:14.038189245 +0100
++++ phase5_final/include/rfid_amcl/pose_utils.h	2026-12-08 16:17:31.656096050 +0100
+@@ -26,3 +26,35 @@
+     pose.position.y += delta.position.x * std::sin(yaw) + delta.position.y * std::cos(yaw);
+     setPlanarYaw(pose, yaw + yawFromQuaternion(delta.orientation));
+ }
++
++// Planar pose (or transform) x, y, yaw
++struct Pose2D {
++    double x = 0.0;
++    double y = 0.0;
++    double yaw = 0.0;
++};
++
++// a * b: b expressed in the frame a
++inline Pose2D compose(const Pose2D& a, const Pose2D& b) {
++    double c = std::cos(a.yaw);
++    double s = std::sin(a.yaw);
++    return {a.x + c * b.x - s * b.y, a.y + s * b.x + c * b.y, wrapAngle(a.yaw + b.yaw)};
++}
++
++inline Pose2D inverse(const Pose2D& a) {
++    double c = std::cos(a.yaw);
++    double s = std::sin(a.yaw);
++    return {-(c * a.x + s * a.y), s * a.x - c * a.y, wrapAngle(-a.yaw)};
++}
++
++inline Pose2D toPose2D(const geometry_msgs::msg::Pose& pose) {
++    return {pose.position.x, pose.position.y, yawFromQuaternion(pose.orientation)};
++}
++
++inline geometry_msgs::msg::Pose toPoseMsg(const Pose2D& pose) {
++    geometry_msgs::msg::Pose msg;
++    msg.position.x = pose.x;
++    msg.position.y = pose.y;
++    setPlanarYaw(msg, pose.yaw);
++    return msg;
++}
+diff -ruN phase3_sequential/include/rfid_amcl/rfid_amcl_node.h phase5_final/include/rfid_amcl/rfid_amcl_node.h
+--- phase3_sequential/include/rfid_amcl/rfid_amcl_node.h	2026-12-08 15:28:14.038325279 +0100
++++ phase5_final/include/rfid_amcl/rfid_amcl_node.h	2026-12-08 16:17:31.656153673 +0100
+@@ -7,8 +7,7 @@
+ #include "visualization_msgs/msg/marker_array.hpp"
+ #include "rfid_msgs/msg/tag_array.hpp"
+ #include "particle_filter.h"
+-#include "tf2_ros/buffer.h"
+-#include "tf2_ros/transform_listener.h"
++#include "output_smoother.h"
+ #include "tf2_ros/transform_broadcaster.h"
+ 
+ class RfidAmclNode : public rclcpp::Node {
+@@ -26,11 +25,14 @@
+     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr m_particlesPub;
+     rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr m_odomFilteredPub;
+ 
+-    // TF2 members
+-    std::shared_ptr<tf2_ros::Buffer> m_tfBuffer;
+-    std::shared_ptr<tf2_ros::TransformListener> m_tfListener;
+     std::shared_ptr<tf2_ros::TransformBroadcaster> m_tfBroadcaster;
+ 
++    // Continuous output: rate-limited map -> odom correction
++    OutputSmoother m_smoother;
++    rclcpp::Time m_lastStepTime;
++    bool m_haveLastStep = false;
++    bool m_smoothOutput = true;
++
+     bool m_debug;
+     bool m_pubOdomFiltered;
+ 
+@@ -42,7 +44,7 @@
+     void publishParticles();
+ 
+     void step();
+-    void publishTf(const geometry_msgs::msg::Pose& mapPose);
++    void publishTf(const Pose2D& mapToOdom);
+ };
+ 
+ #endif // RFID_AMCL_NODE_H
+diff -ruN phase3_sequential/params/rfid_localization_params.yaml phase5_final/params/rfid_localization_params.yaml
+--- phase3_sequential/params/rfid_localization_params.yaml	2026-12-08 15:28:14.038918803 +0100
++++ phase5_final/params/rfid_localization_params.yaml	2026-12-08 16:17:31.656358379 +0100
+@@ -4,10 +4,11 @@
+     debug: true
+     pub_odom_filtered: true
+     wavelength: 0.34
+-    # The Gazebo plugin measures from the robot model origin, at floor level
++    # The Gazebo plugin measures from the robot model origin, base_footprint,
++    # which in the simulation sits 0.056 m above the floor
+     antenna_x: 0.0
+     antenna_y: 0.0
+-    antenna_z: 0.0
++    antenna_z: 0.056
+     # The robot counts as stopped below these speeds, held for stationary_time
+     stationary_lin_vel: 0.01
+     stationary_ang_vel: 0.02
+@@ -16,12 +17,22 @@
+     # Particle count, adapted with KLD-sampling at every resampling
+     min_particles: 300
+     max_particles: 3000
+-    # Initial cloud around /initialpose [m, rad]
++    # Initial cloud: standard deviations of the /initialpose covariance
++    # (RViz sends 0.5 m and 0.26 rad), never less than these [m, rad].
++    # With use_initial_pose_covariance false only these are used: better
++    # accuracy if the initial pose is right, no recovery if it is wrong
+     init_sigma_xy: 0.04
+     init_sigma_yaw: 0.03
++    use_initial_pose_covariance: true
+     # Measurement model: effective phase noise (sets how selective the
+     # weights are) and distance over which the phase history fades
+     phase_sigma: 0.3
++    # Soften the weights while the cloud is wide, by the phase error due to
++    # the spacing between particles
++    adaptive_kappa: true
++    # Over the first metres after /initialpose kappa grows from 0: the first
++    # resamplings cannot lock the cloud on a wrong phase cycle (0 disables)
++    kappa_warmup_distance: 2.0
+     memory_length: 2.0
+     rfid_sync_tolerance: 0.05
+     # Process noise, variance per metre / radian of motion:
+@@ -31,13 +42,34 @@
+     alpha2: 0.0001
+     alpha3: 0.0002
+     alpha4: 0.00001
+-    # Resample when Neff < resample_neff_ratio * N
++    # Resample when Neff < resample_neff_ratio * N and the robot travelled at
++    # least resample_min_distance since the last resampling
+     resample_neff_ratio: 0.5
++    resample_min_distance: 0.0
+     # KLD-sampling: error bound, normal quantile (2.33 = 99%), bins [m, rad]
+     kld_err: 0.05
+     kld_z: 2.33
+     bin_size_xy: 0.1
+     bin_size_yaw: 0.1745
++    # Recovery: particles injected in a disc around the estimate when the
++    # fast average of the likelihood drops below the slow one. Off: in the
++    # tests on clean_01 the likelihood average depends on the spread of the
++    # cloud more than on being lost, and injection made results worse
++    recovery_alpha_slow: 0.001
++    recovery_alpha_fast: 0.1
++    max_injection_ratio: 0.0
++    injection_radius: 1.5
++    injection_yaw_sigma: 0.2
++    # Output: the published pose follows the odometry; the filter corrects
++    # map -> odom at most at these speeds, and not at all while stopped. A
++    # disagreement above snap_distance with an estimate std below snap_max_std
++    # is corrected at once (relocalization)
++    max_correction_lin: 0.1
++    max_correction_ang: 0.1
++    snap_distance: 0.5
++    snap_max_std: 0.15
++    # false: publish the filter estimate as it is (for comparisons)
++    smooth_output: true
+     tag_numbers: 14
+     tag_0: 
+       id: "01"
+diff -ruN phase3_sequential/scripts/benchmark_replay.py phase5_final/scripts/benchmark_replay.py
+--- phase3_sequential/scripts/benchmark_replay.py	2026-12-08 15:28:14.039480092 +0100
++++ phase5_final/scripts/benchmark_replay.py	2026-12-08 16:17:31.656773044 +0100
+@@ -54,10 +54,12 @@
+ 
+ 
+ class Collector(Node):
+-    def __init__(self, error):
++    def __init__(self, error, sigma_xy=0.5, sigma_yaw=0.2618):
+         super().__init__('rfid_amcl_benchmark',
+                          parameter_overrides=[Parameter('use_sim_time', value=True)])
+         self.error = error
++        self.sigma_xy = sigma_xy
++        self.sigma_yaw = sigma_yaw
+         self.truth = []     # (t, x, y, yaw)
+         self.est = []       # (t, x, y, yaw)
+         self.t0 = None
+@@ -94,10 +96,10 @@
+         m.pose.pose.position.y = p.position.y + self.error * math.sin(ERR_DIR)
+         m.pose.pose.orientation.z = math.sin(yaw / 2)
+         m.pose.pose.orientation.w = math.cos(yaw / 2)
+-        # RViz "2D Pose Estimate" default covariance
+-        m.pose.covariance[0] = 0.25
+-        m.pose.covariance[7] = 0.25
+-        m.pose.covariance[35] = 0.06853891945200942
++        # Default: RViz "2D Pose Estimate" covariance (0.5 m, 0.26 rad)
++        m.pose.covariance[0] = self.sigma_xy ** 2
++        m.pose.covariance[7] = self.sigma_xy ** 2
++        m.pose.covariance[35] = self.sigma_yaw ** 2
+         self.pub.publish(m)
+ 
+ 
+@@ -191,7 +193,7 @@
+     time.sleep(2.0)
+ 
+     rclpy.init()
+-    col = Collector(error)
++    col = Collector(error, args.init_sigma_xy, args.init_sigma_yaw)
+     spin = threading.Thread(target=rclpy.spin, args=(col,), daemon=True)
+     spin.start()
+     time.sleep(1.0)
+@@ -226,6 +228,10 @@
+     ap.add_argument('--param', action='append', default=[],
+                     help='extra node parameter, e.g. --param random_seed:=1')
+     ap.add_argument('--out', default='/tmp/rfid_amcl_bench')
++    ap.add_argument('--init-sigma-xy', type=float, default=0.5,
++                    help='std dev sent in the /initialpose covariance (RViz: 0.5)')
++    ap.add_argument('--init-sigma-yaw', type=float, default=0.2618,
++                    help='yaw std dev sent in /initialpose (RViz: 0.26)')
+     ap.add_argument('--plot', action='store_true')
+     args = ap.parse_args()
+     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+diff -ruN phase3_sequential/src/rfid_amcl/differential_motion_model.cpp phase5_final/src/rfid_amcl/differential_motion_model.cpp
+--- phase3_sequential/src/rfid_amcl/differential_motion_model.cpp	2026-12-08 15:28:14.037349441 +0100
++++ phase5_final/src/rfid_amcl/differential_motion_model.cpp	2026-12-08 16:17:31.655730973 +0100
+@@ -17,6 +17,7 @@
+         m_initialized = true;
+         m_belowSince = newTime;
+         m_increment = OdomIncrement();
++        m_appliedOdom = {x, y, yaw};
+         return false;
+     }
+     double dt = newTime - m_currentTime;
+@@ -63,5 +64,6 @@
+     m_refX = x;
+     m_refY = y;
+     m_refYaw = yaw;
++    m_appliedOdom = {x, y, yaw};
+     return true;
+ }
+diff -ruN phase3_sequential/src/rfid_amcl/output_smoother.cpp phase5_final/src/rfid_amcl/output_smoother.cpp
+--- phase3_sequential/src/rfid_amcl/output_smoother.cpp	1970-01-01 01:00:00.000000000 +0100
++++ phase5_final/src/rfid_amcl/output_smoother.cpp	2026-12-08 16:17:31.655877842 +0100
+@@ -0,0 +1,39 @@
++#include "rfid_amcl/output_smoother.h"
++#include <algorithm>
++#include <cmath>
++
++const Pose2D& OutputSmoother::update(const Pose2D& estimate, const Pose2D& odomAtEstimate,
++                                     double dt, bool stationary, double estimateStd) {
++    Pose2D target = compose(estimate, inverse(odomAtEstimate));
++    if(!m_valid) {
++        m_mapToOdom = target;
++        m_valid = true;
++        return m_mapToOdom;
++    }
++    // Where the published transform puts the robot, and how far that is
++    // from the estimate
++    Pose2D published = compose(m_mapToOdom, odomAtEstimate);
++    double dx = estimate.x - published.x;
++    double dy = estimate.y - published.y;
++    double dyaw = wrapAngle(estimate.yaw - published.yaw);
++    double distance = std::hypot(dx, dy);
++
++    if(distance > m_config.snapDistance && estimateStd < m_config.snapMaxStd) {
++        m_mapToOdom = target;
++        m_snaps++;
++        return m_mapToOdom;
++    }
++    if(stationary || dt <= 0.0) {
++        return m_mapToOdom;
++    }
++    double step = std::min(distance, m_config.maxCorrectionLin * dt);
++    double maxTurn = m_config.maxCorrectionAng * dt;
++    Pose2D corrected = published;
++    if(distance > 0.0) {
++        corrected.x += dx / distance * step;
++        corrected.y += dy / distance * step;
++    }
++    corrected.yaw = wrapAngle(published.yaw + std::clamp(dyaw, -maxTurn, maxTurn));
++    m_mapToOdom = compose(corrected, inverse(odomAtEstimate));
++    return m_mapToOdom;
++}
+diff -ruN phase3_sequential/src/rfid_amcl/particle.cpp phase5_final/src/rfid_amcl/particle.cpp
+--- phase3_sequential/src/rfid_amcl/particle.cpp	2026-12-08 15:28:14.037258066 +0100
++++ phase5_final/src/rfid_amcl/particle.cpp	2026-12-08 16:17:31.655703839 +0100
+@@ -20,13 +20,28 @@
+     return std::sqrt(dx * dx + dy * dy + dz * dz);
+ }
+ 
+-double Particle::integrate(const std::vector<TagReading>& readings,
+-                           const RfidTagsInfo& tagsInfo,
+-                           double arc,
+-                           double kappa,
+-                           double memoryLength) {
++double logBesselI0(double x) {
++    // Abramowitz & Stegun 9.8.1 and 9.8.2, relative error below 2e-7
++    x = std::fabs(x);
++    if(x <= 3.75) {
++        double t = (x / 3.75) * (x / 3.75);
++        return std::log(1.0 + t * (3.5156229 + t * (3.0899424 + t * (1.2067492
++                        + t * (0.2659732 + t * (0.0360768 + t * 0.0045813))))));
++    }
++    double t = 3.75 / x;
++    double poly = 0.39894228 + t * (0.01328592 + t * (0.00225319 + t * (-0.00157565
++                  + t * (0.00916281 + t * (-0.02057706 + t * (0.02635537
++                  + t * (-0.01647633 + t * 0.00392377)))))));
++    return x - 0.5 * std::log(x) + std::log(poly);
++}
++
++Particle::IntegrateResult Particle::integrate(const std::vector<TagReading>& readings,
++                                              const RfidTagsInfo& tagsInfo,
++                                              double arc,
++                                              double kappa,
++                                              double memoryLength) {
+     const double phaseScale = 4.0 * M_PI / tagsInfo.getWavelength();
+-    double deltaLog = 0.0;
++    IntegrateResult result;
+     for(const auto& reading : readings) {
+         TagPhaseState& state = tags[reading.index];
+         double predicted = phaseScale * distanceFromTag(tagsInfo.getTag(reading.index), tagsInfo);
+@@ -36,13 +51,19 @@
+             state.S *= decay;
+             state.W *= decay;
+         }
+-        double normBefore = std::abs(state.S);
++        bool established = state.W >= kEstablishedSamples;
++        double logBefore = logBesselI0(kappa * std::abs(state.S));
+         state.S += z;
+         state.W += 1.0;
+         state.lastArc = arc;
+-        deltaLog += kappa * (std::abs(state.S) - normBefore - 1.0);
++        double delta = logBesselI0(kappa * std::abs(state.S)) - logBefore - kappa;
++        result.deltaLog += delta;
++        if(established) {
++            result.informativeLog += delta;
++            result.informative++;
++        }
+     }
+-    return deltaLog;
++    return result;
+ }
+ 
+ double Particle::tagC(size_t index) const {
+diff -ruN phase3_sequential/src/rfid_amcl/particle_filter.cpp phase5_final/src/rfid_amcl/particle_filter.cpp
+--- phase3_sequential/src/rfid_amcl/particle_filter.cpp	2026-12-08 15:28:14.037618125 +0100
++++ phase5_final/src/rfid_amcl/particle_filter.cpp	2026-12-08 16:17:31.655844204 +0100
+@@ -20,10 +20,15 @@
+ ParticleFilter::ParticleFilter() {
+     m_running = false;
+     m_kappa = 1.0;
++    m_kappaUsed = 1.0;
+     m_covariance.fill(0.0);
+     m_bestIndex = 0;
+     m_clusters = 0;
+     m_resamples = 0;
++    m_lastResampleArc = 0.0;
++    m_injected = 0;
++    m_wSlow = 0.0;
++    m_wFast = 0.0;
+     m_estimate.orientation.w = 1.0;
+     m_motionModel = std::make_unique<DifferentialMotionModel>();
+ }
+@@ -99,12 +104,22 @@
+         return;
+     }
+ 
++    std::vector<double> priorWeights;
++    normalizedWeights(priorWeights);
+     double arc = m_motionModel->getTravelledDistance();
++    m_kappaUsed = m_config.adaptiveKappa ? effectiveKappa(priorWeights) : m_kappa;
++    if(m_config.kappaWarmupDistance > 0.0) {
++        m_kappaUsed *= std::min(1.0, arc / m_config.kappaWarmupDistance);
++    }
+     double maxLog = -std::numeric_limits<double>::infinity();
+-    for(auto& p : m_particles) {
+-        p.logWeight += p.integrate(readings, m_tagsInfo, arc, m_kappa, m_config.memoryLength);
++    std::vector<Particle::IntegrateResult> results(m_particles.size());
++    for(size_t i = 0; i < m_particles.size(); i++) {
++        Particle& p = m_particles[i];
++        results[i] = p.integrate(readings, m_tagsInfo, arc, m_kappaUsed, m_config.memoryLength);
++        p.logWeight += results[i].deltaLog;
+         maxLog = std::max(maxLog, p.logWeight);
+     }
++    updateRecovery(priorWeights, results);
+     // Only differences matter: keep the largest log-weight at 0
+     for(auto& p : m_particles) {
+         p.logWeight -= maxLog;
+@@ -112,9 +127,84 @@
+ 
+     std::vector<double> weights;
+     double neff = normalizedWeights(weights);
+-    if(neff < m_config.resampleNeffRatio * m_particles.size()) {
++    if(neff < m_config.resampleNeffRatio * m_particles.size() &&
++       arc - m_lastResampleArc >= m_config.resampleMinDistance) {
+         resample(weights);
++        m_lastResampleArc = arc;
++    }
++}
++
++double ParticleFilter::effectiveKappa(const std::vector<double>& weights) const {
++    // Weighted covariance of (x, y, lever * yaw): a heading error moves the
++    // predicted trajectory by about lever * dyaw over the phase memory
++    const double lever = 0.5 * m_config.memoryLength;
++    double mx = 0.0, my = 0.0, ms = 0.0, mc = 0.0;
++    for(size_t i = 0; i < m_particles.size(); i++) {
++        mx += weights[i] * m_particles[i].x;
++        my += weights[i] * m_particles[i].y;
++        ms += weights[i] * std::sin(m_particles[i].yaw);
++        mc += weights[i] * std::cos(m_particles[i].yaw);
++    }
++    double myaw = std::atan2(ms, mc);
++    double c[3][3] = {{0.0}};
++    for(size_t i = 0; i < m_particles.size(); i++) {
++        double d[3] = {m_particles[i].x - mx, m_particles[i].y - my,
++                       lever * wrapAngle(m_particles[i].yaw - myaw)};
++        for(int r = 0; r < 3; r++) {
++            for(int k = 0; k < 3; k++) {
++                c[r][k] += weights[i] * d[r] * d[k];
++            }
++        }
++    }
++    double det = c[0][0] * (c[1][1] * c[2][2] - c[1][2] * c[2][1])
++               - c[0][1] * (c[1][0] * c[2][2] - c[1][2] * c[2][0])
++               + c[0][2] * (c[1][0] * c[2][1] - c[1][1] * c[2][0]);
++    // Volume of the cloud per particle -> typical distance from the truth to
++    // the nearest particle -> phase error that no particle can avoid
++    double volume = std::pow(2.0 * M_PI, 1.5) * std::sqrt(std::max(0.0, det));
++    double spacing = std::cbrt(volume / std::max<size_t>(1, m_particles.size()));
++    double phaseError = 4.0 * M_PI / m_tagsInfo.getWavelength() * 0.5 * spacing;
++    return 1.0 / (m_config.phaseSigma * m_config.phaseSigma + phaseError * phaseError);
++}
++
++void ParticleFilter::updateRecovery(const std::vector<double>& priorWeights,
++                                    const std::vector<Particle::IntegrateResult>& results) {
++    // Likelihood of one reading averaged over the cloud: close to 1 when the
++    // particles explain the phases, lower when the filter is lost. Readings of
++    // tags just come into view are left out: they cost the same to every
++    // particle and would look like a drop.
++    double meanLikelihood = 0.0;
++    double totalWeight = 0.0;
++    for(size_t i = 0; i < results.size(); i++) {
++        if(results[i].informative > 0) {
++            meanLikelihood += priorWeights[i] * std::exp(results[i].informativeLog / results[i].informative);
++            totalWeight += priorWeights[i];
++        }
++    }
++    if(totalWeight <= 0.0) {
++        return;
+     }
++    meanLikelihood /= totalWeight;
++    if(m_wSlow <= 0.0) {
++        m_wSlow = meanLikelihood;
++        m_wFast = meanLikelihood;
++        return;
++    }
++    m_wSlow += m_config.recoveryAlphaSlow * (meanLikelihood - m_wSlow);
++    m_wFast += m_config.recoveryAlphaFast * (meanLikelihood - m_wFast);
++}
++
++Particle ParticleFilter::randomParticleNearEstimate() {
++    std::uniform_real_distribution<double> uniform(0.0, 1.0);
++    std::normal_distribution<double> yawNoise(0.0, m_config.injectionYawSigma);
++    double r = m_config.injectionRadius * std::sqrt(uniform(m_gen));
++    double a = 2.0 * M_PI * uniform(m_gen);
++    Particle p;
++    p.reset(m_estimate.position.x + r * std::cos(a),
++            m_estimate.position.y + r * std::sin(a),
++            yawFromQuaternion(m_estimate.orientation) + yawNoise(m_gen),
++            m_tagsInfo.size());
++    return p;
+ }
+ 
+ double ParticleFilter::normalizedWeights(std::vector<double>& weights) const {
+@@ -189,13 +279,33 @@
+     });
+     size_t count = kldParticleCount(bins.size());
+ 
++    // Recovery: part of the new set is drawn around the estimate when the
++    // likelihood has dropped. The estimate is refreshed first so the disc is
++    // centred on the current cloud.
++    size_t injected = 0;
++    if(m_wSlow > 0.0 && m_config.maxInjectionRatio > 0.0) {
++        double ratio = std::clamp(1.0 - m_wFast / m_wSlow, 0.0, m_config.maxInjectionRatio);
++        injected = static_cast<size_t>(std::round(ratio * count));
++    }
++    if(injected > 0) {
++        computeEstimate();
++    }
++
+     std::vector<Particle> newParticles;
+     newParticles.reserve(count);
+     // Copies keep their phase history: good particles are never discarded
+-    systematic(count, [&](size_t i) {
++    systematic(count - injected, [&](size_t i) {
+         newParticles.push_back(m_particles[i]);
+         newParticles.back().logWeight = 0.0;
+     });
++    for(size_t k = 0; k < injected; k++) {
++        newParticles.push_back(randomParticleNearEstimate());
++    }
++    if(injected > 0) {
++        // Start the averages again so one drop does not inject forever
++        m_wSlow = m_wFast;
++        m_injected += injected;
++    }
+     m_particles.swap(newParticles);
+     m_resamples++;
+ }
+@@ -211,26 +321,44 @@
+ }
+ 
+ void ParticleFilter::start(const geometry_msgs::msg::Pose& initialPose) {
+-    double yaw0 = yawFromQuaternion(initialPose.orientation);
+-    std::normal_distribution<double> dx(0.0, m_config.initSigmaXY);
+-    std::normal_distribution<double> dyaw(0.0, m_config.initSigmaYaw);
++    geometry_msgs::msg::PoseWithCovariance withCovariance;
++    withCovariance.pose = initialPose;
++    start(withCovariance);
++}
++
++void ParticleFilter::start(const geometry_msgs::msg::PoseWithCovariance& initialPose) {
++    std::array<double, 36> cov{};
++    if(m_config.useInitialPoseCovariance) {
++        cov = initialPose.covariance;
++    }
++    double sigmaX = std::max(m_config.initSigmaXY, std::sqrt(std::max(0.0, cov[0])));
++    double sigmaY = std::max(m_config.initSigmaXY, std::sqrt(std::max(0.0, cov[7])));
++    double sigmaYaw = std::max(m_config.initSigmaYaw, std::sqrt(std::max(0.0, cov[35])));
++    double yaw0 = yawFromQuaternion(initialPose.pose.orientation);
++    std::normal_distribution<double> dx(0.0, sigmaX);
++    std::normal_distribution<double> dy(0.0, sigmaY);
++    std::normal_distribution<double> dyaw(0.0, sigmaYaw);
+     m_particles.assign(m_config.maxParticles, Particle());
+     for(auto& p : m_particles) {
+-        p.reset(initialPose.position.x + dx(m_gen),
+-                initialPose.position.y + dx(m_gen),
++        p.reset(initialPose.pose.position.x + dx(m_gen),
++                initialPose.pose.position.y + dy(m_gen),
+                 yaw0 + dyaw(m_gen),
+                 m_tagsInfo.size());
+     }
+     m_motionModel->reset();
+     m_currentOdom.reset();
+-    m_estimate = initialPose;
++    m_estimate = initialPose.pose;
+     setPlanarYaw(m_estimate, yaw0);
+     m_covariance.fill(0.0);
+-    m_covariance[0] = m_config.initSigmaXY * m_config.initSigmaXY;
+-    m_covariance[4] = m_covariance[0];
+-    m_covariance[8] = m_config.initSigmaYaw * m_config.initSigmaYaw;
++    m_covariance[0] = sigmaX * sigmaX;
++    m_covariance[4] = sigmaY * sigmaY;
++    m_covariance[8] = sigmaYaw * sigmaYaw;
+     m_bestIndex = 0;
+     m_resamples = 0;
++    m_lastResampleArc = 0.0;
++    m_injected = 0;
++    m_wSlow = 0.0;
++    m_wFast = 0.0;
+     m_running = true;
+ }
+ 
+@@ -354,8 +482,12 @@
+     if(m_bestIndex < m_particles.size()) {
+         stats.bestC = m_particles[m_bestIndex].meanC();
+     }
++    stats.kappa = m_kappaUsed;
+     stats.clusters = m_clusters;
+     stats.resamples = m_resamples;
++    stats.injected = m_injected;
++    stats.wSlow = m_wSlow;
++    stats.wFast = m_wFast;
+     stats.stationary = m_motionModel->isStationary();
+     return stats;
+ }
+diff -ruN phase3_sequential/src/rfid_amcl/rfid_amcl_node.cpp phase5_final/src/rfid_amcl/rfid_amcl_node.cpp
+--- phase3_sequential/src/rfid_amcl/rfid_amcl_node.cpp	2026-12-08 15:28:14.037515796 +0100
++++ phase5_final/src/rfid_amcl/rfid_amcl_node.cpp	2026-12-08 16:17:31.655803033 +0100
+@@ -1,13 +1,9 @@
+ #include "rfid_amcl/rfid_amcl_node.h"
+-#include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
+ 
+ // Constructor implementation
+ RfidAmclNode::RfidAmclNode() : Node("rfid_amcl") {
+     RCLCPP_INFO(this->get_logger(), "Node 'rfid_amcl' has started.");
+ 
+-    // Initialize TF buffer and listener
+-    m_tfBuffer = std::make_shared<tf2_ros::Buffer>(this->get_clock());
+-    m_tfListener = std::make_shared<tf2_ros::TransformListener>(*m_tfBuffer);
+     m_tfBroadcaster = std::make_shared<tf2_ros::TransformBroadcaster>(this);
+ 
+     ParticleFilterConfig config;
+@@ -17,8 +13,12 @@
+     // Initial cloud
+     config.initSigmaXY = this->declare_parameter<double>("init_sigma_xy", config.initSigmaXY);
+     config.initSigmaYaw = this->declare_parameter<double>("init_sigma_yaw", config.initSigmaYaw);
++    config.useInitialPoseCovariance = this->declare_parameter<bool>("use_initial_pose_covariance",
++                                                                    config.useInitialPoseCovariance);
+     // Measurement model
+     config.phaseSigma = this->declare_parameter<double>("phase_sigma", config.phaseSigma);
++    config.adaptiveKappa = this->declare_parameter<bool>("adaptive_kappa", config.adaptiveKappa);
++    config.kappaWarmupDistance = this->declare_parameter<double>("kappa_warmup_distance", config.kappaWarmupDistance);
+     config.memoryLength = this->declare_parameter<double>("memory_length", config.memoryLength);
+     config.rfidSyncTolerance = this->declare_parameter<double>("rfid_sync_tolerance", config.rfidSyncTolerance);
+     // Process noise
+@@ -28,10 +28,17 @@
+     config.alpha4 = this->declare_parameter<double>("alpha4", config.alpha4);
+     // Resampling
+     config.resampleNeffRatio = this->declare_parameter<double>("resample_neff_ratio", config.resampleNeffRatio);
++    config.resampleMinDistance = this->declare_parameter<double>("resample_min_distance", config.resampleMinDistance);
+     config.kldErr = this->declare_parameter<double>("kld_err", config.kldErr);
+     config.kldZ = this->declare_parameter<double>("kld_z", config.kldZ);
+     config.binSizeXY = this->declare_parameter<double>("bin_size_xy", config.binSizeXY);
+     config.binSizeYaw = this->declare_parameter<double>("bin_size_yaw", config.binSizeYaw);
++    // Recovery
++    config.recoveryAlphaSlow = this->declare_parameter<double>("recovery_alpha_slow", config.recoveryAlphaSlow);
++    config.recoveryAlphaFast = this->declare_parameter<double>("recovery_alpha_fast", config.recoveryAlphaFast);
++    config.maxInjectionRatio = this->declare_parameter<double>("max_injection_ratio", config.maxInjectionRatio);
++    config.injectionRadius = this->declare_parameter<double>("injection_radius", config.injectionRadius);
++    config.injectionYawSigma = this->declare_parameter<double>("injection_yaw_sigma", config.injectionYawSigma);
+     // 0 draws a random seed; any other value makes runs repeatable
+     config.randomSeed = static_cast<unsigned int>(this->declare_parameter<int>("random_seed", 0));
+     // Standstill detection on the odometry pose
+@@ -39,6 +46,16 @@
+     config.stationaryAngVel = this->declare_parameter<double>("stationary_ang_vel", config.stationaryAngVel);
+     config.stationaryTime = this->declare_parameter<double>("stationary_time", config.stationaryTime);
+ 
++    // Output: limits on the correction of map -> odom
++    OutputSmoother::Config smoother;
++    smoother.maxCorrectionLin = this->declare_parameter<double>("max_correction_lin", smoother.maxCorrectionLin);
++    smoother.maxCorrectionAng = this->declare_parameter<double>("max_correction_ang", smoother.maxCorrectionAng);
++    smoother.snapDistance = this->declare_parameter<double>("snap_distance", smoother.snapDistance);
++    smoother.snapMaxStd = this->declare_parameter<double>("snap_max_std", smoother.snapMaxStd);
++    m_smoother = OutputSmoother(smoother);
++    // false: publish the filter estimate as it is (for comparisons)
++    m_smoothOutput = this->declare_parameter<bool>("smooth_output", true);
++
+     // Topics and output
+     std::string odometry_topic = this->declare_parameter<std::string>("odometry_topic", "/odom");
+     std::string tag_array_topic = this->declare_parameter<std::string>("tag_array_topic", "/rfid_tags");
+@@ -84,33 +101,57 @@
+     // Create a timer to call the step function periodically
+     double step_frequency = this->declare_parameter<double>("step_frequency", 10.0);
+     auto period = std::chrono::duration<double>(1.0 / step_frequency);
+-    m_timer = this->create_wall_timer(period, std::bind(&RfidAmclNode::step, this));
++    // Timer on the node clock: with use_sim_time it follows the simulation
++    m_timer = rclcpp::create_timer(this, this->get_clock(),
++                                   std::chrono::duration_cast<std::chrono::nanoseconds>(period),
++                                   std::bind(&RfidAmclNode::step, this));
+     // Log parameters
+     RCLCPP_INFO(this->get_logger(), "particles: %d-%d, phase_sigma: %.3f rad, memory_length: %.2f m",
+                 config.minParticles, config.maxParticles, config.phaseSigma, config.memoryLength);
+ }
+ 
+ void RfidAmclNode::step() {
+-    if(!m_particleFilter.isRunning()) {
++    auto lastOdom = m_particleFilter.getLastOdom();
++    if(!m_particleFilter.isRunning() || !lastOdom) {
+         return;
+     }
+-    geometry_msgs::msg::Pose mapPose = m_particleFilter.getBestParticlePose();
++    Pose2D estimate = toPose2D(m_particleFilter.getBestParticlePose());
++    const auto& cov = m_particleFilter.getCovariance();
++
++    rclcpp::Time now = this->get_clock()->now();
++    double dt = m_haveLastStep ? (now - m_lastStepTime).seconds() : 0.0;
++    m_lastStepTime = now;
++    m_haveLastStep = true;
++    double estimateStd = std::sqrt(std::max(cov[0], cov[4]));
++    unsigned int snaps = m_smoother.snaps();
++    if(!m_smoothOutput) {
++        m_smoother.reset();
++    }
++    Pose2D mapToOdom = m_smoother.update(estimate, m_particleFilter.getOdomAtEstimate(), dt,
++                                         m_particleFilter.isStationary(), estimateStd);
++    if(m_smoother.snaps() != snaps) {
++        RCLCPP_INFO(this->get_logger(), "Estimate far from the published pose: correction applied at once.");
++    }
++
+     if(m_debug) {
+         publishParticles();
+     }
+     ParticleFilterStats stats = m_particleFilter.getStats();
+     RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+-                         "N=%zu Neff=%.0f bestC=%.3f clusters=%zu resamples=%zu %s",
+-                         stats.particles, stats.neff, stats.bestC, stats.clusters,
+-                         stats.resamples, stats.stationary ? "stopped" : "moving");
++                         "N=%zu Neff=%.0f bestC=%.3f kappa=%.2f clusters=%zu resamples=%zu injected=%zu "
++                         "w_slow=%.3f w_fast=%.3f %s",
++                         stats.particles, stats.neff, stats.bestC, stats.kappa, stats.clusters,
++                         stats.resamples, stats.injected, stats.wSlow, stats.wFast,
++                         stats.stationary ? "stopped" : "moving");
+     if(m_pubOdomFiltered) {
++        // Robot pose in map: published map -> odom composed with the latest odometry
+         nav_msgs::msg::Odometry odomFiltered;
+-        odomFiltered.header.stamp = this->get_clock()->now();
++        odomFiltered.header.stamp = lastOdom->header.stamp;
+         odomFiltered.header.frame_id = "map";
+-        odomFiltered.child_frame_id = "base_footprint";
+-        odomFiltered.pose.pose = mapPose;
++        odomFiltered.child_frame_id = lastOdom->child_frame_id.empty() ? "base_footprint" : lastOdom->child_frame_id;
++        odomFiltered.pose.pose = toPoseMsg(compose(mapToOdom, toPose2D(lastOdom->pose.pose)));
++        odomFiltered.twist = lastOdom->twist;
+         // x, y, yaw block of the 6x6 covariance (x y z roll pitch yaw)
+-        const auto& cov = m_particleFilter.getCovariance();
+         const int rows[3] = {0, 1, 5};
+         for(int r = 0; r < 3; r++) {
+             for(int c = 0; c < 3; c++) {
+@@ -119,7 +160,7 @@
+         }
+         m_odomFilteredPub->publish(odomFiltered);
+     }
+-    publishTf(mapPose);
++    publishTf(mapToOdom);
+ }
+ 
+ void RfidAmclNode::odometryCallback(const nav_msgs::msg::Odometry::SharedPtr msg) {
+@@ -132,31 +173,20 @@
+ 
+ void RfidAmclNode::initialPoseCallback(const geometry_msgs::msg::PoseWithCovarianceStamped::SharedPtr msg) {
+     RCLCPP_INFO(this->get_logger(), "Initial pose received: starting the filter.");
+-    m_particleFilter.start(msg->pose.pose);
++    m_particleFilter.start(msg->pose);
++    m_smoother.reset();
+ }
+ 
+-void RfidAmclNode::publishTf(const geometry_msgs::msg::Pose& mapPose) {
+-    geometry_msgs::msg::TransformStamped odom_to_base_link;
+-    try {
+-        odom_to_base_link = m_tfBuffer->lookupTransform("odom", "base_footprint", tf2::TimePointZero);
+-    } catch (tf2::TransformException &ex) {
+-        RCLCPP_WARN(this->get_logger(), "Could not transform 'odom' to 'base_footprint': %s", ex.what());
+-        return;
+-    }
+-
+-    // map -> odom = (map -> base) * (odom -> base)^-1
+-    tf2::Transform map_to_base_link_tf;
+-    tf2::fromMsg(mapPose, map_to_base_link_tf);
+-    tf2::Transform odom_to_base_link_tf;
+-    tf2::fromMsg(odom_to_base_link.transform, odom_to_base_link_tf);
+-    tf2::Transform map_to_odom = map_to_base_link_tf * odom_to_base_link_tf.inverse();
+-
+-    geometry_msgs::msg::TransformStamped map_to_odom_msg;
+-    map_to_odom_msg.header.stamp = this->get_clock()->now();
+-    map_to_odom_msg.header.frame_id = "map";
+-    map_to_odom_msg.child_frame_id = "odom";
+-    map_to_odom_msg.transform = tf2::toMsg(map_to_odom);
+-    m_tfBroadcaster->sendTransform(map_to_odom_msg);
++void RfidAmclNode::publishTf(const Pose2D& mapToOdom) {
++    geometry_msgs::msg::TransformStamped msg;
++    msg.header.stamp = this->get_clock()->now();
++    msg.header.frame_id = "map";
++    msg.child_frame_id = "odom";
++    msg.transform.translation.x = mapToOdom.x;
++    msg.transform.translation.y = mapToOdom.y;
++    msg.transform.rotation.z = std::sin(mapToOdom.yaw / 2.0);
++    msg.transform.rotation.w = std::cos(mapToOdom.yaw / 2.0);
++    m_tfBroadcaster->sendTransform(msg);
+ }
+ 
+ void RfidAmclNode::publishParticles() {
+diff -ruN phase3_sequential/test/test_particle_filter.cpp phase5_final/test/test_particle_filter.cpp
+--- phase3_sequential/test/test_particle_filter.cpp	2026-12-08 15:28:14.039613270 +0100
++++ phase5_final/test/test_particle_filter.cpp	2026-12-08 16:17:31.656827291 +0100
+@@ -8,11 +8,13 @@
+ 
+ #include "rfid_amcl/particle.h"
+ #include "rfid_amcl/particle_filter.h"
++#include "rfid_amcl/output_smoother.h"
+ 
+ namespace {
+ 
+ constexpr double kLambda = 0.34;
+ constexpr double kPhi0 = 0.1;
++constexpr double kKappa = 1.0 / (0.3 * 0.3);
+ 
+ RfidTagsInfo makeTags(const std::vector<std::array<double, 3>>& positions) {
+     RfidTagsInfo info;
+@@ -74,7 +76,7 @@
+         for(size_t i = 0; i < world.size(); i++) {
+             readings.push_back({static_cast<int>(i), measuredPhase(world.getTag(static_cast<int>(i)), s, 0.0)});
+         }
+-        total += particle.integrate(readings, modelInfo, s, 1.0 / (0.3 * 0.3), 0.0);
++        total += particle.integrate(readings, modelInfo, s, kKappa, 0.0).deltaLog;
+     }
+     return total;
+ }
+@@ -87,7 +89,19 @@
+     p.reset(0.0, 0.0, 0.0, info.size());
+     double logLik = runStraightLine(p, info, 0.0, 0.0);
+     EXPECT_NEAR(p.tagC(0), 1.0, 1e-9);
+-    EXPECT_NEAR(logLik, 0.0, 1e-6);
++    // The increments telescope to log I0(kappa N) - N kappa
++    double n = p.tags[0].W;
++    EXPECT_NEAR(logLik, logBesselI0(kKappa * n) - n * kKappa, 1e-6);
++}
++
++TEST(Particle, LogBesselI0) {
++    EXPECT_NEAR(logBesselI0(0.0), 0.0, 1e-7);
++    EXPECT_NEAR(logBesselI0(1.0), std::log(std::cyl_bessel_i(0.0, 1.0)), 1e-6);
++    EXPECT_NEAR(logBesselI0(3.75), std::log(std::cyl_bessel_i(0.0, 3.75)), 1e-6);
++    EXPECT_NEAR(logBesselI0(11.1), std::log(std::cyl_bessel_i(0.0, 11.1)), 1e-6);
++    EXPECT_NEAR(logBesselI0(300.0), std::log(std::cyl_bessel_i(0.0, 300.0)), 1e-6);
++    // Large arguments do not overflow
++    EXPECT_TRUE(std::isfinite(logBesselI0(1e5)));
+ }
+ 
+ TEST(Particle, AlongTrackOffsetIsLessCoherent) {
+@@ -153,12 +167,17 @@
+     EXPECT_NEAR(std::abs(paper) / meas.size(), std::abs(sum) / meas.size(), 1e-12);
+ }
+ 
+-TEST(Particle, FirstReadingIsNeutral) {
++TEST(Particle, FirstReadingCostsTheSameToEveryParticle) {
+     RfidTagsInfo info = makeTags({{{1.0, 1.0, 1.158}}, {{3.0, -1.0, 1.158}}});
+-    Particle p;
+-    p.reset(0.7, -0.3, 0.4, info.size());
+     std::vector<TagReading> readings = {{0, 1.2}, {1, 4.0}};
+-    EXPECT_NEAR(p.integrate(readings, info, 0.0, 11.0, 2.0), 0.0, 1e-12);
++    Particle a;
++    a.reset(0.7, -0.3, 0.4, info.size());
++    Particle b;
++    b.reset(-2.0, 1.5, -1.0, info.size());
++    double expected = 2.0 * (logBesselI0(kKappa) - kKappa);
++    EXPECT_NEAR(a.integrate(readings, info, 0.0, kKappa, 2.0).deltaLog, expected, 1e-9);
++    EXPECT_NEAR(b.integrate(readings, info, 0.0, kKappa, 2.0).deltaLog, expected, 1e-9);
++    EXPECT_LT(expected, -1.0);
+ }
+ 
+ TEST(Particle, ManyTagsInOneMessageEqualSeparateMessages) {
+@@ -175,9 +194,9 @@
+         for(size_t i = 0; i < info.size(); i++) {
+             all.push_back({static_cast<int>(i), measuredPhase(info.getTag(static_cast<int>(i)), s, 0.0)});
+         }
+-        logTogether += together.integrate(all, info, s, 11.0, 2.0);
++        logTogether += together.integrate(all, info, s, kKappa, 2.0).deltaLog;
+         for(const auto& reading : all) {
+-            logSeparate += separate.integrate({reading}, info, s, 11.0, 2.0);
++            logSeparate += separate.integrate({reading}, info, s, kKappa, 2.0).deltaLog;
+         }
+     }
+     EXPECT_NEAR(logTogether, logSeparate, 1e-9);
+@@ -190,11 +209,11 @@
+     RfidTagsInfo info = makeTags({{{1.0, 1.0, 1.158}}});
+     Particle p;
+     p.reset(0.0, 0.0, 0.0, info.size());
+-    p.integrate({{0, 1.0}}, info, 0.0, 11.0, 1.0);
+-    p.integrate({{0, 1.0}}, info, 0.0, 11.0, 1.0);
++    p.integrate({{0, 1.0}}, info, 0.0, kKappa, 1.0);
++    p.integrate({{0, 1.0}}, info, 0.0, kKappa, 1.0);
+     EXPECT_NEAR(p.tags[0].W, 2.0, 1e-12);
+     // After 5 memory lengths the old samples weigh e^-5 each
+-    p.integrate({{0, 1.0}}, info, 5.0, 11.0, 1.0);
++    p.integrate({{0, 1.0}}, info, 5.0, kKappa, 1.0);
+     EXPECT_NEAR(p.tags[0].W, 1.0 + 2.0 * std::exp(-5.0), 1e-12);
+ }
+ 
+@@ -209,6 +228,7 @@
+         config.maxParticles = 1000;
+         config.initSigmaXY = 0.1;
+         config.initSigmaYaw = 0.05;
++        config.kappaWarmupDistance = 0.0;
+     }
+ 
+     geometry_msgs::msg::Pose startPose() {
+@@ -316,3 +336,49 @@
+     EXPECT_DOUBLE_EQ(after.position.x, before.position.x);
+     EXPECT_DOUBLE_EQ(after.position.y, before.position.y);
+ }
++
++TEST(OutputSmoother, FirstUpdateTakesTheEstimate) {
++    OutputSmoother smoother;
++    Pose2D estimate{1.0, 2.0, 0.3};
++    Pose2D odom{0.5, -0.2, 0.1};
++    Pose2D mapToOdom = smoother.update(estimate, odom, 0.0, false, 1.0);
++    Pose2D robot = compose(mapToOdom, odom);
++    EXPECT_NEAR(robot.x, 1.0, 1e-12);
++    EXPECT_NEAR(robot.y, 2.0, 1e-12);
++    EXPECT_NEAR(robot.yaw, 0.3, 1e-12);
++}
++
++TEST(OutputSmoother, CorrectionIsRateLimitedAtTheRobot) {
++    OutputSmoother smoother;
++    // Robot far from the odom origin: a yaw correction must not swing it
++    Pose2D odom{10.0, 0.0, 0.0};
++    smoother.update({10.0, 0.0, 0.0}, odom, 0.0, false, 0.01);
++    Pose2D mapToOdom = smoother.update({10.3, 0.0, 0.05}, odom, 0.1, false, 0.01);
++    Pose2D robot = compose(mapToOdom, odom);
++    EXPECT_NEAR(robot.x, 10.01, 1e-9);   // 0.1 m/s for 0.1 s
++    EXPECT_NEAR(robot.y, 0.0, 1e-9);
++    EXPECT_NEAR(robot.yaw, 0.01, 1e-9);  // 0.1 rad/s for 0.1 s
++}
++
++TEST(OutputSmoother, NoCorrectionWhileStopped) {
++    OutputSmoother smoother;
++    Pose2D odom{1.0, 1.0, 0.0};
++    Pose2D first = smoother.update({1.0, 1.0, 0.0}, odom, 0.0, false, 0.01);
++    Pose2D second = smoother.update({1.2, 1.1, 0.05}, odom, 0.1, true, 0.01);
++    EXPECT_DOUBLE_EQ(first.x, second.x);
++    EXPECT_DOUBLE_EQ(first.y, second.y);
++    EXPECT_DOUBLE_EQ(first.yaw, second.yaw);
++}
++
++TEST(OutputSmoother, ConfidentRelocalizationIsAppliedAtOnce) {
++    OutputSmoother smoother;
++    Pose2D odom{0.0, 0.0, 0.0};
++    smoother.update({0.0, 0.0, 0.0}, odom, 0.0, false, 0.01);
++    // Far but uncertain: rate limited
++    Pose2D slow = smoother.update({1.0, 0.0, 0.0}, odom, 0.1, false, 0.5);
++    EXPECT_NEAR(compose(slow, odom).x, 0.01, 1e-9);
++    // Far and confident: snap
++    Pose2D snapped = smoother.update({1.0, 0.0, 0.0}, odom, 0.1, false, 0.05);
++    EXPECT_NEAR(compose(snapped, odom).x, 1.0, 1e-9);
++    EXPECT_EQ(smoother.snaps(), 1u);
++}

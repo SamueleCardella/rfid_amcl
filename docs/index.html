@@ -1,0 +1,532 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Architettura rfid_amcl</title>
+<meta name="claude:search" content="Documentazione tecnica del pacchetto ROS 2 rfid_amcl: architettura del nodo, struttura delle classi e algoritmo di localizzazione a particelle basato sul metodo dei fasori con tag UHF-RFID passivi. Contiene una demo interattiva della mappa dell'indice di matching, diagrammi dei topic e delle classi, formule collegate al codice, tabella dei parametri e un elenco ragionato di bug e miglioramenti. Pagina bianca e nera con un campo verde menta.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=Space+Grotesk:wght@500;700&display=swap" rel="stylesheet">
+<style>
+/* VOICE work: technical reference for the author and thesis reviewers
+   IDEA an RF bench notebook: the phase-matching index measured on a grid, like a beam-pattern plot
+   PICTURE live heatmap of the matching index C over initial-position errors, driven by model/L_th/noise controls
+   COLOUR white ground, black ink, one mint field (#b8f5d0); night black with mint as ink
+   TYPE Space Grotesk 700 + Inter
+   LAYOUT laptop: mint column (title, finding, live figures, scene) | white column (heatmap + controls); phone: stacked in that order */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0b0c0b);--ink:light-dark(#0b0c0b,#eef1ee);--mut:light-dark(#4b504d,#a9b1ac);--rule:light-dark(#dcdfdc,#2a2e2b);--mint:#b8f5d0;--field:light-dark(#b8f5d0,#11231a);--fink:light-dark(#0b0c0b,#b8f5d0);--soft:light-dark(#f3f5f3,#151816);--code:light-dark(#eef7f1,#16201a)}
+:root[data-theme=light]{color-scheme:light}
+:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,-apple-system,"Segoe UI",sans-serif;overflow-x:clip}
+h1,h2,h3{font-family:"Space Grotesk",Inter,system-ui,sans-serif;font-weight:700;letter-spacing:-.02em;line-height:1.08;margin:0}
+h1{font-size:clamp(34px,4.4vw,52px);max-width:14ch}
+h2{font-size:clamp(24px,2.6vw,32px);max-width:30ch;margin-bottom:14px}
+h3{font-size:19px;margin:22px 0 6px}
+p{margin:0 0 12px;max-width:70ch}
+a{color:inherit;text-decoration-thickness:1px;text-underline-offset:2px}
+code,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.88em;overflow-wrap:anywhere}
+code{background:var(--code);padding:1px 4px;border-radius:3px}
+pre{background:var(--code);padding:14px 16px;border-radius:4px;overflow-x:auto;font-size:14px;line-height:1.5;margin:0 0 14px}
+pre code{background:none;padding:0}
+.band{padding-block:clamp(28px,4vw,56px);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px))}
+.wrap{max-width:1240px;margin:0 auto}
+.rule{border-top:1px solid var(--rule)}
+.hero{display:grid;grid-template-columns:minmax(0,1fr)}
+.lead{background:var(--field);color:var(--fink)}
+.lead p{font-size:17px}
+.lead .note{font-size:14px;margin-top:4px}
+.figs{display:grid;grid-template-columns:repeat(auto-fit,minmax(9em,1fr));gap:12px 24px;margin:20px 0 18px;border-top:1px solid color-mix(in srgb,var(--fink) 30%,transparent);padding-top:14px}
+.figs div{display:flex;flex-direction:column}
+.big{font:700 clamp(44px,6vw,76px)/1 "Space Grotesk",Inter,sans-serif;letter-spacing:-.03em;white-space:nowrap;font-variant-numeric:tabular-nums}
+.mid{font:700 clamp(30px,3.4vw,44px)/1 "Space Grotesk",Inter,sans-serif;letter-spacing:-.02em;white-space:nowrap;font-variant-numeric:tabular-nums}
+.figs small{font-size:14px;margin-top:6px}
+.scene{min-height:270px;border-top:1px solid color-mix(in srgb,var(--fink) 30%,transparent);margin-top:6px}
+.fig{position:relative}
+.fig>svg,.fig>canvas{position:absolute;inset:0;width:100%;height:100%}
+.cap{font-size:14px;color:var(--mut);margin-top:8px;max-width:70ch}
+.lead .cap{color:var(--fink)}
+.demo{display:flex;flex-direction:column;gap:14px}
+.hm{aspect-ratio:1/1;width:100%;max-width:520px;min-height:260px}
+.legend{display:flex;align-items:center;gap:10px;font-size:14px;max-width:560px}
+.legend i{flex:1;height:12px;border:1px solid var(--rule);background:linear-gradient(90deg,var(--bg),var(--mint) 55%,var(--ink))}
+.ctrl{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 22px;max-width:560px}
+.ctrl label,.ctrl legend{font-size:14px;font-weight:600;display:flex;justify-content:space-between;gap:8px}
+.ctrl output{font-weight:400;font-variant-numeric:tabular-nums;white-space:nowrap}
+fieldset{border:0;margin:0;padding:0}
+.seg{position:relative;display:flex;border:1px solid var(--ink);border-radius:4px;overflow:hidden;margin-top:6px}
+.seg input{position:absolute;opacity:0;pointer-events:none}
+.seg label{flex:1;justify-content:center;font-weight:400;padding:10px 8px;min-height:44px;align-items:center;cursor:pointer;text-align:center;font-size:14px}
+.seg input:checked+label{background:var(--ink);color:var(--bg)}
+.seg input:focus-visible+label{outline:2px solid var(--mint);outline-offset:-4px}
+.seg label+input+label{border-left:1px solid var(--ink)}
+input[type=range]{width:100%;height:44px;margin:0;accent-color:var(--ink);cursor:pointer}
+.cols{display:grid;grid-template-columns:minmax(0,1fr);gap:20px 48px}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:15px}
+th,td{text-align:left;vertical-align:top;padding:9px 10px;border-bottom:1px solid var(--rule)}
+th{font-weight:600;border-bottom:1.5px solid var(--ink)}
+td.n{white-space:nowrap;font-variant-numeric:tabular-nums}
+.diagram{overflow-x:auto;margin:6px 0 4px}
+.diagram svg{display:block;width:100%;min-width:860px;max-width:1040px;height:auto}
+.diagram text{font:13px Inter,system-ui,sans-serif;fill:currentColor}
+.diagram .t{font-weight:700;font-size:14px}
+.diagram .s{fill:var(--mut);font-size:12px}
+.nest{border:1.5px solid var(--ink);border-radius:6px;padding:14px 16px 16px}
+.nest .nest{border-width:1px;margin-top:12px}
+.nest.hot{background:var(--field);color:var(--fink);border-color:var(--fink)}
+.nest h3{margin:0;font-size:17px}
+.nest p{font-size:15px;margin:4px 0 0}
+.nest .f{font-size:13px;color:var(--mut)}
+.nest.hot .f{color:var(--fink)}
+.classes{display:grid;grid-template-columns:minmax(0,1fr);gap:16px}
+.side{display:grid;gap:16px;align-content:start}
+.steps{display:grid;grid-template-columns:minmax(0,1fr);gap:8px 40px;margin-top:8px}
+.step{padding:16px 0;border-top:1px solid var(--rule)}
+.step h3{margin-top:0}
+math{font-size:1.08em}
+math[display=block]{margin:10px 0;overflow-x:auto;overflow-y:hidden;padding:4px 0}
+.ref{font-size:14px;color:var(--mut)}
+.walks{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-top:10px}
+.walk{aspect-ratio:1/1;max-height:260px;width:100%}
+.walkcap{font-size:14px;margin-top:4px}
+.walkcap b{font-variant-numeric:tabular-nums}
+.tag{display:inline-block;font-size:13px;font-weight:600;padding:1px 7px;border-radius:3px;border:1px solid var(--ink);white-space:nowrap}
+.tag.b{background:var(--ink);color:var(--bg)}
+.tag.m{background:var(--mint);color:#0b0c0b;border-color:#0b0c0b}
+footer{font-size:14px;color:var(--mut)}
+@media(min-width:900px){.hero{grid-template-columns:minmax(0,5fr) minmax(0,6fr);min-height:min(100svh,920px)}.cols{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}.classes{grid-template-columns:minmax(0,3fr) minmax(0,2fr)}.steps{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}}
+@media(max-width:600px){table{font-size:13px}th,td{padding:6px 4px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-bottom:1px solid var(--rule)}.stack td{display:flex;justify-content:space-between;gap:12px;border:0;padding:3px 0}.stack td::before{content:attr(data-l);font-weight:600;flex:none;max-width:40%}.stack td>span{text-align:right}.ctrl{grid-template-columns:minmax(0,1fr)}}
+@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto}}
+</style>
+</head>
+<body>
+<span id="pBg" style="color:var(--bg)" hidden></span><span id="pInk" style="color:var(--ink)" hidden></span><span id="pMut" style="color:var(--mut)" hidden></span>
+
+<header class="hero">
+  <div class="lead band">
+    <h1>Localizzazione RFID con il metodo dei fasori</h1>
+    <p style="margin-top:18px"><code>rfid_amcl</code> stima la posizione del robot in mappa con un filtro a particelle. Ogni particella prevede come dovrebbe ruotare la fase dei tag RFID lungo il tratto percorso e pesa tanto di più quanto la sua previsione coincide con la fase misurata.</p>
+    <p>Il metodo funziona in simulazione, ma oggi la precisione è limitata da quattro bug e da alcune semplificazioni del modello. La più costosa è la distanza calcolata in 2D: con tag a 1,16 m di altezza sposta il picco di verosimiglianza di 14–27 cm nella geometria qui sotto, anche con odometria perfetta.</p>
+    <div class="figs" aria-live="polite">
+      <div><span class="big" id="err">–</span><small>errore del picco di C con le impostazioni scelte a destra</small></div>
+      <div><span class="mid" id="cmax">–</span><small>valore massimo di C (1 = accordo perfetto)</small></div>
+    </div>
+    <div class="fig scene" id="scene"><svg role="img" aria-label="Scenario della demo: traiettoria rettilinea del robot e posizione dei tag T1 e T2"></svg></div>
+    <p class="cap">Scenario della demo, vista dall'alto: il robot percorre in linea retta la porzione L<sub>th</sub> leggendo i tag a ogni passo di 5 cm.</p>
+    <p class="note">Documento riferito al commit <code>59cfb87</code> di <code>rfid_amcl</code>, dicembre 2026.</p>
+  </div>
+  <div class="demo band">
+    <div class="fig hm" id="hmBox"><canvas id="hm" role="img" aria-label="Mappa dell'indice di matching C in funzione dell'errore iniziale della particella"></canvas></div>
+    <div class="legend"><span>C = 0</span><i></i><span>1</span></div>
+    <p class="cap" style="margin-top:0">Indice C di particelle partite con un errore (Δx, Δy) rispetto alla partenza vera. Il mirino tratteggiato è la posizione corretta, il cerchio la particella con C più alto. Orientamento noto e odometria perfetta: resta solo l'effetto del modello di fase.</p>
+    <div class="ctrl">
+      <fieldset>
+        <legend>Distanza tag–antenna</legend>
+        <div class="seg"><input type="radio" name="model" id="m2" value="2d" checked><label for="m2">2D, come il codice</label><input type="radio" name="model" id="m3" value="3d"><label for="m3">3D, con l'altezza</label></div>
+      </fieldset>
+      <fieldset>
+        <legend>Tag letti</legend>
+        <div class="seg"><input type="radio" name="nt" id="t1" value="1"><label for="t1">solo T1</label><input type="radio" name="nt" id="t2" value="2" checked><label for="t2">T1 e T2</label></div>
+      </fieldset>
+      <div><label for="lth"><span>Lunghezza della porzione L<sub>th</sub></span> <output id="lthO">2,00 m</output></label><input type="range" id="lth" min="0.25" max="3" step="0.25" value="2"></div>
+      <div><label for="sig"><span>Rumore di fase σ</span> <output id="sigO">0,01 rad</output></label><input type="range" id="sig" min="0" max="0.5" step="0.01" value="0.01"></div>
+    </div>
+  </div>
+</header>
+
+<main>
+<section class="band rule"><div class="wrap">
+  <h2>Il nodo fonde odometria a 50 Hz e fasi RFID a 10 Hz e pubblica la trasformata map→odom</h2>
+  <p>Il pacchetto si chiama <code>rfid_amcl_node</code> e produce un solo eseguibile. Il launch <code>rfid_localization_auto.launch.py</code> lo avvia insieme a <code>map_server</code> e al suo lifecycle manager. La mappa serve solo alla visualizzazione: il filtro non la legge.</p>
+  <figure style="margin:0">
+    <div class="diagram">
+      <svg viewBox="0 0 1040 410" role="img" aria-label="Grafo ROS 2: Gazebo pubblica odometria e fasi RFID verso rfid_amcl, che pubblica la trasformata map-odom, le particelle e la posa filtrata verso RViz e rosbag">
+        <defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+        <g fill="none" stroke="currentColor">
+          <rect x="16" y="16" width="240" height="300" rx="6" stroke-width="1.5"/>
+          <rect x="32" y="56" width="208" height="56" rx="4"/>
+          <rect x="32" y="136" width="208" height="56" rx="4"/>
+          <rect x="32" y="216" width="208" height="56" rx="4"/>
+          <rect x="440" y="16" width="240" height="330" rx="6" stroke-dasharray="5 4"/>
+          <rect x="456" y="56" width="208" height="140" rx="4" stroke-width="2" fill="#b8f5d0"/>
+          <rect x="456" y="222" width="208" height="44" rx="4"/>
+          <rect x="456" y="288" width="208" height="44" rx="4"/>
+          <rect x="840" y="56" width="184" height="190" rx="6" stroke-width="1.5"/>
+          <rect x="16" y="352" width="664" height="44" rx="4" stroke-dasharray="2 3"/>
+        </g>
+        <g stroke="currentColor" fill="none" stroke-width="1.3" marker-end="url(#ar)">
+          <path d="M240 76H454"/>
+          <path d="M240 98H454"/>
+          <path d="M240 164H454"/>
+          <path d="M840 84H666"/>
+          <path d="M664 116H838"/>
+          <path d="M664 146H838"/>
+          <path d="M664 244H780V200H838"/>
+          <path d="M560 288V268"/>
+          <path d="M456 184H350V350"/>
+          <path d="M136 272V350"/>
+        </g>
+        <text class="t" x="32" y="40">Gazebo, robot bcr_bot</text>
+        <text class="t" x="44" y="80">diff_drive</text><text class="s" x="44" y="100">odometria e tf</text>
+        <text class="t" x="44" y="160">rfid_antenna_plugin</text><text class="s" x="44" y="180">fase e RSSI dei tag</text>
+        <text class="t" x="44" y="240">p3d</text><text class="s" x="44" y="260">posa vera (benchmark)</text>
+        <text class="s" x="454" y="36">rfid_localization_auto.launch.py</text>
+        <text class="t" x="470" y="82" style="fill:#0b0c0b">rfid_amcl</text>
+        <text x="470" y="104" style="fill:#0b0c0b">filtro a particelle</text>
+        <text x="470" y="126" style="fill:#0b0c0b">900 particelle</text>
+        <text x="470" y="148" style="fill:#0b0c0b">timer di stima 10 Hz</text>
+        <text class="t" x="470" y="249">map_server</text>
+        <text class="t" x="470" y="315">lifecycle_manager</text>
+        <text class="t" x="856" y="80">RViz</text>
+        <text class="s" x="856" y="180">2D Pose Estimate avvia</text>
+        <text class="s" x="856" y="196">il filtro; display Map con</text>
+        <text class="s" x="856" y="212">durability Transient Local</text>
+        <text class="t" x="32" y="379">rosbag e plot_localization_error.py</text>
+        <text x="266" y="70">/odom 50 Hz</text>
+        <text x="266" y="92">tf odom→base_footprint</text>
+        <text x="266" y="158">/rfid/tag_array 10 Hz</text>
+        <text x="692" y="78">/initialpose</text>
+        <text x="692" y="110">tf map→odom 10 Hz</text>
+        <text x="692" y="140">/rfid_amcl/particles</text>
+        <text x="692" y="238">/map</text>
+        <text x="570" y="283">attiva</text>
+        <text transform="translate(344 268) rotate(-90)" text-anchor="middle">/odom/filtered</text>
+        <text x="146" y="340">/p3d_ground_truth</text>
+      </svg>
+    </div>
+    <figcaption class="cap">Topic e trasformate scambiati in simulazione. Il nodo legge <code>odom→base_footprint</code> e pubblica <code>map→odom</code>, così RViz e Nav2 vedono il robot in mappa senza toccare l'odometria.</figcaption>
+  </figure>
+  <div class="scroll" style="margin-top:18px">
+    <table class="stack">
+      <thead><tr><th>Interfaccia</th><th>Tipo</th><th>Direzione</th><th>Uso nel nodo</th></tr></thead>
+      <tbody>
+        <tr><td data-l="Interfaccia"><span><code>/odom</code></span></td><td data-l="Tipo"><span>nav_msgs/Odometry</span></td><td data-l="Direzione"><span>ingresso</span></td><td data-l="Uso"><span>velocità × dt sposta tutte le particelle; ogni L<sub>th</sub> percorsi fa scattare il ricampionamento</span></td></tr>
+        <tr><td data-l="Interfaccia"><span><code>/rfid/tag_array</code></span></td><td data-l="Tipo"><span>rfid_msgs/TagArray</span></td><td data-l="Direzione"><span>ingresso</span></td><td data-l="Uso"><span>fase <code>phi</code> di ogni tag letto; accettata solo se entro 50 ms dall'ultima odometria in movimento</span></td></tr>
+        <tr><td data-l="Interfaccia"><span><code>/initialpose</code></span></td><td data-l="Tipo"><span>PoseWithCovarianceStamped</span></td><td data-l="Direzione"><span>ingresso</span></td><td data-l="Uso"><span>avvia (o riavvia) il filtro attorno alla posa data</span></td></tr>
+        <tr><td data-l="Interfaccia"><span>tf <code>odom→base_footprint</code></span></td><td data-l="Tipo"><span>tf2</span></td><td data-l="Direzione"><span>ingresso</span></td><td data-l="Uso"><span>serve a ricavare <code>map→odom</code> dalla posa stimata</span></td></tr>
+        <tr><td data-l="Interfaccia"><span>tf <code>map→odom</code></span></td><td data-l="Tipo"><span>tf2</span></td><td data-l="Direzione"><span>uscita</span></td><td data-l="Uso"><span>posa stimata, pubblicata a 10 Hz</span></td></tr>
+        <tr><td data-l="Interfaccia"><span><code>/odom/filtered</code></span></td><td data-l="Tipo"><span>nav_msgs/Odometry</span></td><td data-l="Direzione"><span>uscita</span></td><td data-l="Uso"><span>stessa posa in frame <code>map</code>, per il benchmark (<code>pub_odom_filtered</code>)</span></td></tr>
+        <tr><td data-l="Interfaccia"><span><code>rfid_amcl/particles</code></span></td><td data-l="Tipo"><span>MarkerArray</span></td><td data-l="Direzione"><span>uscita</span></td><td data-l="Uso"><span>frecce delle particelle, la migliore in verde (<code>debug</code>)</span></td></tr>
+      </tbody>
+    </table>
+  </div>
+</div></section>
+
+<section class="band rule"><div class="wrap">
+  <h2>Quattro livelli annidati: il nodo, il filtro, la particella e un fasore per ogni tag</h2>
+  <p>Ogni livello possiede il successivo per valore: il nodo contiene il filtro, il filtro un vettore di particelle e ogni particella una mappa <code>id tag → Phasor</code> con la propria storia di fase.</p>
+  <div class="classes">
+    <div class="nest">
+      <h3>RfidAmclNode</h3><span class="f">rfid_amcl_node.h, rfid_amcl_node.cpp</span>
+      <p>Legge i parametri, crea subscriber e publisher, inoltra i messaggi al filtro e a ogni tick del timer pubblica stima, particelle e tf.</p>
+      <div class="nest">
+        <h3>ParticleFilter</h3><span class="f">particle_filter.h, particle_filter.cpp</span>
+        <p><code>odomUpdate</code> propaga e ricampiona, <code>rfidUpdate</code> aggiorna le fasi, <code>getBestParticlePose</code> produce la stima.</p>
+        <div class="nest hot">
+          <h3>Particle × 900</h3><span class="f">particle.h, particle.cpp</span>
+          <p>Posa 2D corrente, verosimiglianza <code>m_likelihood</code> = C<sup>(p)</sup> e mappa dei fasori.</p>
+          <div class="nest" style="background:var(--bg);color:var(--ink);border-color:var(--ink)">
+            <h3>Phasor, uno per tag visto</h3><span class="f">struct in particle.h</span>
+            <p>Fase di riferimento misurata e calcolata, storie di fasori, prodotto scalare e norme accumulati, indice C del tag.</p>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="side">
+      <div class="nest">
+        <h3>DifferentialMotionModel</h3><span class="f">eredita da BaseMotionModel, differential_motion_model.cpp</span>
+        <p>Integra <code>twist × dt</code> nel frame del robot, accumula la distanza percorsa e segnala quando il robot è fermo.</p>
+      </div>
+      <div class="nest">
+        <h3>RfidTagsInfo</h3><span class="f">rfid_tags_info.h</span>
+        <p>Mappa <code>id → posa</code> dei 14 tag di riferimento, letta dai parametri. Il filtro ne tiene una copia, le particelle un puntatore.</p>
+      </div>
+      <div class="nest">
+        <h3>RfidTagPhase</h3><span class="f">rfid_tag_phase.h</span>
+        <p>Coppia id e fase misurata, estratta da ogni <code>TagArray</code>.</p>
+      </div>
+    </div>
+  </div>
+</div></section>
+
+<section class="band rule"><div class="wrap">
+  <h2>Ogni particella confronta la propria storia di fase con quella misurata</h2>
+  <p>Il metodo è quello di Motroni, Buffi, Nepa e Tellini (IEEE TIM, 2021). La fase assoluta di un tag è inutilizzabile perché contiene un offset ignoto φ<sub>0</sub> ed è nota solo modulo 2π. Muovendosi, però, il robot raccoglie una sequenza di fasi, come un'antenna sintetica: la <em>variazione</em> di fase dipende solo da come cambia la distanza dal tag, e quella si può prevedere per ogni ipotesi di traiettoria. Nelle formule <i>i</i> indica il tag, <i>k</i> il campione, <i>p</i> la particella e j l'unità immaginaria.</p>
+  <div class="steps">
+    <div class="step">
+      <h3>Il lettore misura una fase che cresce con la distanza</h3>
+      <math display="block"><msub><mi>φ</mi><mrow><mi>k</mi><mo>,</mo><mi>i</mi></mrow></msub><mo>=</mo><mfrac><mrow><mn>4</mn><mi>π</mi><msub><mi>d</mi><mrow><mi>k</mi><mo>,</mo><mi>i</mi></mrow></msub></mrow><mi>λ</mi></mfrac><mo>+</mo><msub><mi>φ</mi><mrow><mn>0</mn><mo>,</mo><mi>i</mi></mrow></msub><mspace width="1em"></mspace><mo>(</mo><mi>mod</mi><mspace width=".3em"></mspace><mn>2</mn><mi>π</mi><mo>)</mo></math>
+      <p>Il segnale fa andata e ritorno, quindi la fase compie un giro ogni λ/2 = 17 cm. Con λ = 0,34 m siamo nella banda UHF europea, circa 868 MHz.</p>
+      <p class="ref">Simulatore: <a href="https://github.com/SamueleCardella/rfid_antenna_plugin">rfid_antenna_plugin</a>, <code>rfid_antenna.cpp:171</code>.</p>
+    </div>
+    <div class="step">
+      <h3>La storia relativa elimina l'offset</h3>
+      <math display="block"><mi>Δ</mi><msub><mi>φ</mi><mrow><mi>k</mi><mo>,</mo><mi>i</mi></mrow></msub><mo>=</mo><msub><mi>φ</mi><mrow><mi>k</mi><mo>,</mo><mi>i</mi></mrow></msub><mo>−</mo><msub><mi>φ</mi><mrow><mn>1</mn><mo>,</mo><mi>i</mi></mrow></msub><mo>,</mo><mspace width="1em"></mspace><msub><mi mathvariant="bold">b</mi><mi>i</mi></msub><mo>=</mo><mo>[</mo><mn>1</mn><mo>,</mo><msup><mi>e</mi><mrow><mo>−</mo><mi>j</mi><mi>Δ</mi><msub><mi>φ</mi><mrow><mn>2</mn><mo>,</mo><mi>i</mi></mrow></msub></mrow></msup><mo>,</mo><mo>…</mo><mo>,</mo><msup><mi>e</mi><mrow><mo>−</mo><mi>j</mi><mi>Δ</mi><msub><mi>φ</mi><mrow><mi>N</mi><mo>,</mo><mi>i</mi></mrow></msub></mrow></msup><mo>]</mo></math>
+      <p>Il primo campione di ogni tag fa da riferimento. Sottraendolo, φ<sub>0</sub> sparisce; usando fasori e<sup>−jΔφ</sup> al posto degli angoli, sparisce anche l'ambiguità di 2π.</p>
+      <p class="ref">Codice: <a href="https://github.com/SamueleCardella/rfid_amcl/blob/59cfb87/src/rfid_amcl/particle.cpp#L53-L69">particle.cpp:53–69</a>.</p>
+    </div>
+    <div class="step">
+      <h3>Ogni particella calcola la storia che avrebbe misurato</h3>
+      <math display="block"><mi>Δ</mi><msubsup><mover accent="true"><mi>φ</mi><mo>~</mo></mover><mrow><mi>k</mi><mo>,</mo><mi>i</mi></mrow><mrow><mo>(</mo><mi>p</mi><mo>)</mo></mrow></msubsup><mo>=</mo><mfrac><mrow><mn>4</mn><mi>π</mi></mrow><mi>λ</mi></mfrac><mo>(</mo><msubsup><mover accent="true"><mi>d</mi><mo>~</mo></mover><mrow><mi>k</mi><mo>,</mo><mi>i</mi></mrow><mrow><mo>(</mo><mi>p</mi><mo>)</mo></mrow></msubsup><mo>−</mo><msubsup><mover accent="true"><mi>d</mi><mo>~</mo></mover><mrow><mn>1</mn><mo>,</mo><mi>i</mi></mrow><mrow><mo>(</mo><mi>p</mi><mo>)</mo></mrow></msubsup><mo>)</mo><mo>,</mo><mspace width="1em"></mspace><msubsup><mi mathvariant="bold">a</mi><mi>i</mi><mrow><mo>(</mo><mi>p</mi><mo>)</mo></mrow></msubsup><mo>=</mo><mo>[</mo><mn>1</mn><mo>,</mo><mo>…</mo><mo>,</mo><msup><mi>e</mi><mrow><mo>−</mo><mi>j</mi><mi>Δ</mi><msubsup><mover accent="true"><mi>φ</mi><mo>~</mo></mover><mrow><mi>N</mi><mo>,</mo><mi>i</mi></mrow><mrow><mo>(</mo><mi>p</mi><mo>)</mo></mrow></msubsup></mrow></msup><mo>]</mo></math>
+      <p>d̃ è la distanza tra la posizione della particella e il tag noto. Nel codice è calcolata nel piano x–y: la quota del tag, letta dai parametri, non viene usata.</p>
+      <p class="ref">Codice: <a href="https://github.com/SamueleCardella/rfid_amcl/blob/59cfb87/src/rfid_amcl/particle.cpp#L65-L70">particle.cpp:65–70</a>.</p>
+    </div>
+    <div class="step">
+      <h3>L'indice C misura quanto le due storie sono allineate</h3>
+      <math display="block"><msubsup><mi>C</mi><mi>i</mi><mrow><mo>(</mo><mi>p</mi><mo>)</mo></mrow></msubsup><mo>=</mo><mfrac><mrow><mo>|</mo><mo>⟨</mo><msub><mi mathvariant="bold">b</mi><mi>i</mi></msub><mo>,</mo><msubsup><mi mathvariant="bold">a</mi><mi>i</mi><mrow><mo>(</mo><mi>p</mi><mo>)</mo></mrow></msubsup><mo>⟩</mo><mo>|</mo></mrow><mrow><mo>‖</mo><msub><mi mathvariant="bold">b</mi><mi>i</mi></msub><mo>‖</mo><mspace width=".2em"></mspace><mo>‖</mo><msubsup><mi mathvariant="bold">a</mi><mi>i</mi><mrow><mo>(</mo><mi>p</mi><mo>)</mo></mrow></msubsup><mo>‖</mo></mrow></mfrac><mo>=</mo><mfrac><mn>1</mn><mi>N</mi></mfrac><mrow><mo>|</mo><munderover><mo>∑</mo><mrow><mi>k</mi><mo>=</mo><mn>1</mn></mrow><mi>N</mi></munderover><msup><mi>e</mi><mrow><mi>j</mi><mo>(</mo><mi>Δ</mi><msub><mi>φ</mi><mrow><mi>k</mi><mo>,</mo><mi>i</mi></mrow></msub><mo>−</mo><mi>Δ</mi><msubsup><mover accent="true"><mi>φ</mi><mo>~</mo></mover><mrow><mi>k</mi><mo>,</mo><mi>i</mi></mrow><mrow><mo>(</mo><mi>p</mi><mo>)</mo></mrow></msubsup><mo>)</mo></mrow></msup><mo>|</mo></mrow></math>
+      <p>Ogni campione è un vettore unitario che ruota dell'errore di fase. Se la particella è nel posto giusto i vettori puntano tutti nella stessa direzione e la loro media ha lunghezza 1; se è spostata, si avvolgono su sé stessi e C crolla.</p>
+      <p class="ref">Codice: <a href="https://github.com/SamueleCardella/rfid_amcl/blob/59cfb87/src/rfid_amcl/particle.cpp#L77-L117">particle.cpp:77–117</a>, calcolato in modo incrementale.</p>
+    </div>
+  </div>
+  <div class="walks" aria-live="polite">
+    <div><div class="fig walk" id="w0"><svg role="img" aria-label="Somma dei fasori per la particella nella posizione corretta"></svg></div><p class="walkcap">Particella nella posizione vera: <b id="w0c">–</b></p></div>
+    <div><div class="fig walk" id="w1"><svg role="img" aria-label="Somma dei fasori per una particella spostata di 10 centimetri in avanti"></svg></div><p class="walkcap">Particella spostata di 10 cm in avanti: <b id="w1c">–</b></p></div>
+  </div>
+  <p class="cap">I vettori e<sup>j(Δφ−Δφ̃)</sup> del tag T1 messi in fila, scalati di 1/N dentro il cerchio unitario: la distanza finale dal centro è C. Seguono i comandi della demo in cima; con il modello 2D anche la particella giusta non arriva al bordo. Un solo tag vincola male alcune direzioni (con il modello 3D uno spostamento laterale di 10 cm lascia C a 0,99): per questo servono più tag o porzioni più lunghe.</p>
+  <div class="steps" style="margin-top:18px">
+    <div class="step">
+      <h3>Più tag si combinano con una media</h3>
+      <math display="block"><msup><mi>C</mi><mrow><mo>(</mo><mi>p</mi><mo>)</mo></mrow></msup><mo>=</mo><mfrac><mn>1</mn><msub><mi>N</mi><mi>T</mi></msub></mfrac><munder><mo>∑</mo><mi>i</mi></munder><msubsup><mi>C</mi><mi>i</mi><mrow><mo>(</mo><mi>p</mi><mo>)</mo></mrow></msubsup></math>
+      <p>La media è fatta sui tag con almeno due campioni. C<sup>(p)</sup> diventa il peso della particella, sempre tra 0 e 1.</p>
+      <p class="ref">Codice: <a href="https://github.com/SamueleCardella/rfid_amcl/blob/59cfb87/src/rfid_amcl/particle.cpp#L114-L116">particle.cpp:114–116</a>.</p>
+    </div>
+    <div class="step">
+      <h3>La stima è la media pesata delle particelle migliori</h3>
+      <math display="block"><mover accent="true"><mi mathvariant="bold">p</mi><mo>^</mo></mover><mo>=</mo><mfrac><mrow><munder><mo>∑</mo><mrow><mi>p</mi><mo>∈</mo><mi>S</mi></mrow></munder><msup><mi>C</mi><mrow><mo>(</mo><mi>p</mi><mo>)</mo></mrow></msup><msup><mi mathvariant="bold">q</mi><mrow><mo>(</mo><mi>p</mi><mo>)</mo></mrow></msup></mrow><mrow><munder><mo>∑</mo><mrow><mi>p</mi><mo>∈</mo><mi>S</mi></mrow></munder><msup><mi>C</mi><mrow><mo>(</mo><mi>p</mi><mo>)</mo></mrow></msup></mrow></mfrac></math>
+      <p>S è il 10% delle particelle con C più alto, escluse quelle con C ≤ 0,1. L'orientamento è una media circolare di seno e coseno. Se nessuna particella supera la soglia resta la stima precedente.</p>
+      <p class="ref">Codice: <a href="https://github.com/SamueleCardella/rfid_amcl/blob/59cfb87/src/rfid_amcl/particle_filter.cpp#L83-L130">particle_filter.cpp:83–130</a>.</p>
+    </div>
+  </div>
+</div></section>
+
+<section class="band rule"><div class="wrap">
+  <h2>Il filtro lavora a porzioni di 2 m: alla fine di ognuna ricampiona e azzera le storie</h2>
+  <p>Una porzione più lunga è un'antenna sintetica più grande: il picco di C si stringe, ma la stima arriva più tardi e l'errore odometrico ha più tempo per accumularsi. Nel codice la lunghezza è il parametro <code>distance_threshold</code> (L<sub>th</sub>).</p>
+  <figure style="margin:0">
+    <div class="diagram">
+      <svg viewBox="0 0 960 230" role="img" aria-label="Una porzione di traiettoria: odometria continua, letture dei tag con primo campione di riferimento, lettura mancata che azzera la storia e ricampionamento a fine porzione">
+        <defs><pattern id="hatch" width="6" height="14" patternUnits="userSpaceOnUse"><path d="M3 0V14" stroke="currentColor" stroke-width="1"/></pattern></defs>
+        <text class="s" x="16" y="52">odometria 50 Hz</text>
+        <rect x="170" y="38" width="700" height="20" fill="url(#hatch)" opacity=".55"/>
+        <text class="s" x="16" y="98">tag T1 10 Hz</text>
+        <g fill="currentColor" id="t1row"></g>
+        <text class="s" x="16" y="144">tag T2 10 Hz</text>
+        <g fill="currentColor" id="t2row"></g>
+        <line x1="170" y1="186" x2="870" y2="186" stroke="currentColor"/>
+        <g class="s" id="axis"></g>
+        <line x1="870" y1="24" x2="870" y2="196" stroke="currentColor" stroke-width="2.5"/>
+        <text class="t" x="864" y="18" text-anchor="end">L_th = 2 m: ricampionamento</text>
+        <circle cx="268" cy="92" r="7" fill="#b8f5d0" stroke="currentColor" stroke-width="1.5"/>
+        <text x="280" y="78">riferimento φ₁</text>
+        <circle cx="408" cy="138" r="7" fill="#b8f5d0" stroke="currentColor" stroke-width="1.5"/>
+        <text x="420" y="124">riferimento φ₁</text>
+        <line x1="618" y1="126" x2="618" y2="152" stroke="currentColor" stroke-width="2" stroke-dasharray="2 2"/>
+        <text x="612" y="170" text-anchor="end">lettura mancata: la storia di T2 riparte</text>
+      </svg>
+    </div>
+    <figcaption class="cap">Cosa succede in una porzione. Le letture di ogni tag formano una storia a sé, con il proprio primo campione di riferimento; a L<sub>th</sub> le nuove particelle nascono senza storia. Asse in metri percorsi.</figcaption>
+  </figure>
+  <div class="cols" style="margin-top:18px">
+    <div>
+      <h3>Propagazione con l'odometria</h3>
+      <p>A ogni <code>/odom</code> il modello calcola Δx = v<sub>x</sub>·dt, Δy = v<sub>y</sub>·dt e Δθ = ω·dt nel frame del robot. Ogni particella ruota questo spostamento con il proprio orientamento e lo somma alla propria posa. Se il robot è fermo (velocità ≤ 0,001) non succede nulla.</p>
+      <p class="ref"><a href="https://github.com/SamueleCardella/rfid_amcl/blob/59cfb87/src/rfid_amcl/differential_motion_model.cpp#L11-L29">differential_motion_model.cpp:11–29</a>, <a href="https://github.com/SamueleCardella/rfid_amcl/blob/59cfb87/src/rfid_amcl/particle.cpp#L119-L136">particle.cpp:119–136</a></p>
+    </div>
+    <div>
+      <h3>Ricampionamento a fine porzione</h3>
+      <p>Quando la distanza percorsa supera L<sub>th</sub>, le particelle vengono estratte con probabilità proporzionale a C (ricampionamento sistematico) e ognuna rinasce con un disturbo gaussiano di deviazione σ<sub>x</sub>, σ<sub>y</sub>, σ<sub>θ</sub>. Le nuove particelle hanno storie vuote e C = 0 fino alla seconda lettura di un tag.</p>
+      <p class="ref"><a href="https://github.com/SamueleCardella/rfid_amcl/blob/59cfb87/src/rfid_amcl/particle_filter.cpp#L134-L179">particle_filter.cpp:134–179</a>, <a href="https://github.com/SamueleCardella/rfid_amcl/blob/59cfb87/src/rfid_amcl/particle.cpp#L9-L29">particle.cpp:9–29</a></p>
+    </div>
+  </div>
+</div></section>
+
+<section class="band rule"><div class="wrap">
+  <h2>Parametri: quasi tutti nel file YAML, quattro costanti scritte nel codice</h2>
+  <div class="scroll">
+    <table class="stack">
+      <thead><tr><th>Parametro</th><th>Valore YAML</th><th>Default nel codice</th><th>Significato</th></tr></thead>
+      <tbody>
+        <tr><td data-l="Parametro"><span><code>covx</code>, <code>covy</code></span></td><td class="n" data-l="YAML"><span>0,04 m</span></td><td class="n" data-l="Default"><span>0,1</span></td><td data-l="Significato"><span>deviazione standard del disturbo in x e y alla nascita delle particelle; il nome dice covarianza ma è usato come σ</span></td></tr>
+        <tr><td data-l="Parametro"><span><code>cova</code></span></td><td class="n" data-l="YAML"><span>0,03 rad</span></td><td class="n" data-l="Default"><span>0,1</span></td><td data-l="Significato"><span>deviazione standard del disturbo sull'orientamento</span></td></tr>
+        <tr><td data-l="Parametro"><span><code>min_particles</code>, <code>max_particles</code></span></td><td class="n" data-l="YAML"><span>800, 1000</span></td><td class="n" data-l="Default"><span>500, 2000</span></td><td data-l="Significato"><span>il filtro usa sempre (min + max) / 2 = 900 particelle: il numero non si adatta</span></td></tr>
+        <tr><td data-l="Parametro"><span><code>distance_threshold</code></span></td><td class="n" data-l="YAML"><span>2,0 m</span></td><td class="n" data-l="Default"><span>0,5</span></td><td data-l="Significato"><span>lunghezza L<sub>th</sub> della porzione prima del ricampionamento</span></td></tr>
+        <tr><td data-l="Parametro"><span><code>tag_numbers</code>, <code>tag_N.id/x/y/z</code></span></td><td class="n" data-l="YAML"><span>14 tag</span></td><td class="n" data-l="Default"><span>0</span></td><td data-l="Significato"><span>posizioni dei tag di riferimento in frame <code>map</code>; z viene letta ma non usata</span></td></tr>
+        <tr><td data-l="Parametro"><span><code>tag_array_topic</code></span></td><td class="n" data-l="YAML"><span>/rfid/tag_array</span></td><td class="n" data-l="Default"><span>/rfid_tags</span></td><td data-l="Significato"><span>topic delle letture RFID</span></td></tr>
+        <tr><td data-l="Parametro"><span><code>odometry_topic</code>, <code>set_initial_pose_topic</code></span></td><td class="n" data-l="YAML"><span>non impostati</span></td><td class="n" data-l="Default"><span>/odom, /initialpose</span></td><td data-l="Significato"><span>ingressi di odometria e posa iniziale</span></td></tr>
+        <tr><td data-l="Parametro"><span><code>step_frequency</code></span></td><td class="n" data-l="YAML"><span>non impostato</span></td><td class="n" data-l="Default"><span>10 Hz</span></td><td data-l="Significato"><span>frequenza di stima e di pubblicazione (timer a tempo reale)</span></td></tr>
+        <tr><td data-l="Parametro"><span><code>debug</code>, <code>pub_odom_filtered</code></span></td><td class="n" data-l="YAML"><span>true, true</span></td><td class="n" data-l="Default"><span>false, false</span></td><td data-l="Significato"><span>pubblicano le particelle e <code>/odom/filtered</code></span></td></tr>
+        <tr><td data-l="Parametro"><span>λ</span></td><td class="n" data-l="YAML"><span>nel codice</span></td><td class="n" data-l="Default"><span>0,34 m</span></td><td data-l="Significato"><span>lunghezza d'onda, <a href="https://github.com/SamueleCardella/rfid_amcl/blob/59cfb87/src/rfid_amcl/particle.cpp#L58">particle.cpp:58</a> e <a href="https://github.com/SamueleCardella/rfid_amcl/blob/59cfb87/src/rfid_amcl/particle.cpp#L68">68</a></span></td></tr>
+        <tr><td data-l="Parametro"><span>soglia di sincronizzazione</span></td><td class="n" data-l="YAML"><span>nel codice</span></td><td class="n" data-l="Default"><span>0,05 s</span></td><td data-l="Significato"><span>scarto massimo tra lettura RFID e odometria, <a href="https://github.com/SamueleCardella/rfid_amcl/blob/59cfb87/src/rfid_amcl/particle_filter.cpp#L13">particle_filter.cpp:13</a></span></td></tr>
+        <tr><td data-l="Parametro"><span>selezione della stima</span></td><td class="n" data-l="YAML"><span>nel codice</span></td><td class="n" data-l="Default"><span>10%, C &gt; 0,1</span></td><td data-l="Significato"><span>particelle usate nella media, <a href="https://github.com/SamueleCardella/rfid_amcl/blob/59cfb87/src/rfid_amcl/particle_filter.cpp#L95-L100">particle_filter.cpp:95–100</a></span></td></tr>
+        <tr><td data-l="Parametro"><span>soglia di fermo</span></td><td class="n" data-l="YAML"><span>nel codice</span></td><td class="n" data-l="Default"><span>0,001</span></td><td data-l="Significato"><span>sotto questa velocità l'odometria viene ignorata, <a href="https://github.com/SamueleCardella/rfid_amcl/blob/59cfb87/src/rfid_amcl/differential_motion_model.cpp#L23-L27">differential_motion_model.cpp:23–27</a></span></td></tr>
+      </tbody>
+    </table>
+  </div>
+</div></section>
+
+<section class="band rule"><div class="wrap cols">
+  <div>
+    <h2>Il simulatore produce fasi molto pulite e, di default, odometria perfetta</h2>
+    <p>Il plugin Gazebo <code>rfid_antenna_plugin</code>, montato sul robot, pubblica a 10 Hz una lettura per ogni modello il cui nome contiene <code>rfid_tag</code>, se il tag è entro 7,5 m e dentro ±1,5 rad dall'asse x del robot. La fase è <code>4π·d/λ + 0,1 + rumore</code> modulo 2π, con d distanza <em>3D</em> dall'origine del modello e rumore gaussiano di σ = 0,01 rad.</p>
+    <p>Due conseguenze per le prove. Primo, il filtro calcola le distanze in 2D mentre il simulatore le misura in 3D, e i tag sono quasi tutti tra 0,9 e 1,2 m di quota: è l'errore che la demo in cima mette in evidenza. Secondo, <code>bcr_bot_gazebo_spawn.launch.py</code> usa <code>odometry_source:=world</code>, quindi l'odometria non deriva: per valutare quanto l'RFID corregge la deriva serve <code>odometry_source:=encoder</code> con rumore aggiunto.</p>
+  </div>
+  <div>
+    <h2>Rispetto al paper: stessa idea, ma propagazione e ricampionamento diversi</h2>
+    <div class="scroll">
+      <table class="stack">
+        <thead><tr><th>Aspetto</th><th>Paper</th><th>rfid_amcl</th></tr></thead>
+        <tbody>
+          <tr><td data-l="Aspetto"><span>distanza tag</span></td><td data-l="Paper"><span>euclidea 3D, eq. 3 e 10</span></td><td data-l="rfid_amcl"><span>solo nel piano x–y</span></td></tr>
+          <tr><td data-l="Aspetto"><span>propagazione</span></td><td data-l="Paper"><span>odometria più rumore α·u a ogni passo, eq. 8</span></td><td data-l="rfid_amcl"><span>stesso spostamento per tutte, rumore solo alla nascita</span></td></tr>
+          <tr><td data-l="Aspetto"><span>letture intermittenti</span></td><td data-l="Paper"><span>sottoinsieme di letture per ogni tag</span></td><td data-l="rfid_amcl"><span>storia azzerata se il tag manca in un messaggio</span></td></tr>
+          <tr><td data-l="Aspetto"><span>indice C</span></td><td data-l="Paper"><span>eq. 14 per tag, media eq. 15</span></td><td data-l="rfid_amcl"><span>stessa formula, incrementale</span></td></tr>
+          <tr><td data-l="Aspetto"><span>stima</span></td><td data-l="Paper"><span>media pesata di tutte, eq. 16</span></td><td data-l="rfid_amcl"><span>10% migliore con C &gt; 0,1</span></td></tr>
+          <tr><td data-l="Aspetto"><span>finestra</span></td><td data-l="Paper"><span>L<sub>th</sub>, stima dei primi L<sub>est</sub> ≤ L<sub>th</sub></span></td><td data-l="rfid_amcl"><span>L<sub>th</sub> senza sovrapposizione</span></td></tr>
+          <tr><td data-l="Aspetto"><span>ricampionamento</span></td><td data-l="Paper"><span>sopravvive la frazione η migliore, copiata 1/η volte</span></td><td data-l="rfid_amcl"><span>sistematico proporzionale a C più disturbo</span></td></tr>
+          <tr><td data-l="Aspetto"><span>centro di fase</span></td><td data-l="Paper"><span>braccio A dell'antenna, eq. 20</span></td><td data-l="rfid_amcl"><span>coincide con base_footprint</span></td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div></section>
+
+<section class="band rule"><div class="wrap">
+  <h2>Dove intervenire per migliorare le prestazioni</h2>
+  <p>In ordine di priorità. I primi quattro sono bug che rendono C inaffidabile o il filtro instabile e conviene correggerli prima di misurare qualsiasi altra modifica. I link puntano alle righe del commit <code>59cfb87</code>.</p>
+  <div class="scroll">
+    <table class="stack">
+      <thead><tr><th>Tipo</th><th>Problema</th><th>Dove</th><th>Effetto</th><th>Correzione proposta</th></tr></thead>
+      <tbody>
+        <tr><td data-l="Tipo"><span><span class="tag b">bug</span></span></td><td data-l="Problema"><span>C sommato più volte per messaggio</span></td><td data-l="Dove"><span><a href="https://github.com/SamueleCardella/rfid_amcl/blob/59cfb87/src/rfid_amcl/particle.cpp#L72">particle.cpp:72</a></span></td><td data-l="Effetto"><span><code>computeLikelihood()</code> è chiamata dentro il ciclo sui tag e risomma l'ultimo campione di <em>tutti</em> i tag: con più tag visibili ogni campione pesa fino a tante volte quanti sono i tag del messaggio</span></td><td data-l="Correzione"><span>accumulare prodotto e norme subito dopo ogni <code>push_back</code> e fare la media una sola volta, dopo il ciclo</span></td></tr>
+        <tr><td data-l="Tipo"><span><span class="tag b">bug</span></span></td><td data-l="Problema"><span>campi di <code>Phasor</code> non inizializzati</span></td><td data-l="Dove"><span><a href="https://github.com/SamueleCardella/rfid_amcl/blob/59cfb87/include/rfid_amcl/particle.h#L13-L22">particle.h:13–22</a></span></td><td data-l="Effetto"><span><code>measuredNorm</code>, <code>computedNorm</code> e <code>C</code> partono da valori indeterminati: comportamento indefinito</span></td><td data-l="Correzione"><span>inizializzatori <code>= 0.0</code> nella struct</span></td></tr>
+        <tr><td data-l="Tipo"><span><span class="tag b">bug</span></span></td><td data-l="Problema"><span>ricampionamento con tutti i pesi a zero</span></td><td data-l="Dove"><span><a href="https://github.com/SamueleCardella/rfid_amcl/blob/59cfb87/src/rfid_amcl/particle_filter.cpp#L144-L152">particle_filter.cpp:144–152</a></span></td><td data-l="Effetto"><span>se in 2 m nessun tag è letto due volte, la normalizzazione fa 0/0 e tutte le particelle vengono clonate dalla prima: la nuvola collassa su un'ipotesi a caso</span></td><td data-l="Correzione"><span>saltare il ricampionamento (o solo diffondere) quando la somma dei pesi è nulla</span></td></tr>
+        <tr><td data-l="Tipo"><span><span class="tag b">bug</span></span></td><td data-l="Problema"><span>funzione virtuale senza <code>return</code></span></td><td data-l="Dove"><span><a href="https://github.com/SamueleCardella/rfid_amcl/blob/59cfb87/include/rfid_amcl/base_motion_model.h#L36">base_motion_model.h:36</a></span></td><td data-l="Effetto"><span>comportamento indefinito se mai chiamata; oggi è sempre ridefinita</span></td><td data-l="Correzione"><span>renderla virtuale pura (<code>= 0</code>)</span></td></tr>
+        <tr><td data-l="Tipo"><span><span class="tag m">modello</span></span></td><td data-l="Problema"><span>distanza 2D invece di 3D</span></td><td data-l="Dove"><span><a href="https://github.com/SamueleCardella/rfid_amcl/blob/59cfb87/src/rfid_amcl/particle.cpp#L56-L57">particle.cpp:56–57</a>, <a href="https://github.com/SamueleCardella/rfid_amcl/blob/59cfb87/src/rfid_amcl/particle.cpp#L65-L66">65–66</a></span></td><td data-l="Effetto"><span>picco di C spostato di 14–27 cm e C massimo ridotto (0,65–0,73 con porzioni da 2–3 m) nella geometria della demo</span></td><td data-l="Correzione"><span>usare la z del tag e un parametro per la quota dell'antenna</span></td></tr>
+        <tr><td data-l="Tipo"><span><span class="tag m">modello</span></span></td><td data-l="Problema"><span>nessun rumore di processo</span></td><td data-l="Dove"><span><a href="https://github.com/SamueleCardella/rfid_amcl/blob/59cfb87/src/rfid_amcl/particle_filter.cpp#L45-L47">particle_filter.cpp:45–47</a></span></td><td data-l="Effetto"><span>dentro una porzione le traiettorie ipotizzate differiscono solo per la posa iniziale: la deriva dell'odometria reale non è rappresentata</span></td><td data-l="Correzione"><span>disturbo per passo proporzionale allo spostamento, come l'eq. 8 del paper</span></td></tr>
+        <tr><td data-l="Tipo"><span><span class="tag m">modello</span></span></td><td data-l="Problema"><span>storia persa a ogni lettura mancata</span></td><td data-l="Dove"><span><a href="https://github.com/SamueleCardella/rfid_amcl/blob/59cfb87/src/rfid_amcl/particle.cpp#L32-L46">particle.cpp:32–46</a></span></td><td data-l="Effetto"><span>con un lettore reale (anticollisione, multipath) le storie restano corte e C poco discriminante</span></td><td data-l="Correzione"><span>tenere il fasore fino al ricampionamento o a un timeout</span></td></tr>
+        <tr><td data-l="Tipo"><span><span class="tag m">modello</span></span></td><td data-l="Problema"><span>λ fissa e antenna nel centro del robot</span></td><td data-l="Dove"><span><a href="https://github.com/SamueleCardella/rfid_amcl/blob/59cfb87/src/rfid_amcl/particle.cpp#L58">particle.cpp:58</a></span></td><td data-l="Effetto"><span>un lettore reale cambia canale (in Europa 4 canali tra 865 e 868 MHz) e l'antenna ha un braccio rispetto a base_footprint</span></td><td data-l="Correzione"><span>frequenza per lettura nel messaggio <code>Tag</code>, braccio dell'antenna da tf</span></td></tr>
+        <tr><td data-l="Tipo"><span><span class="tag">robustezza</span></span></td><td data-l="Problema"><span>primo dt con orologio di sistema</span></td><td data-l="Dove"><span><a href="https://github.com/SamueleCardella/rfid_amcl/blob/59cfb87/src/rfid_amcl/particle_filter.cpp#L33">particle_filter.cpp:33</a></span></td><td data-l="Effetto"><span>con <code>use_sim_time</code> il primo dt dopo l'avvio vale circa −1,8·10⁹ s: se il robot si sta muovendo le particelle saltano lontanissimo</span></td><td data-l="Correzione"><span>prendere il tempo dal primo messaggio, o usare gli spostamenti di posa dell'odometria</span></td></tr>
+        <tr><td data-l="Tipo"><span><span class="tag">robustezza</span></span></td><td data-l="Problema"><span>stima congelata dopo il ricampionamento</span></td><td data-l="Dove"><span><a href="https://github.com/SamueleCardella/rfid_amcl/blob/59cfb87/src/rfid_amcl/particle_filter.cpp#L98-L100">particle_filter.cpp:98–100</a></span></td><td data-l="Effetto"><span>tutte le particelle hanno C = 0 finché un tag non è letto due volte: la posa pubblicata resta ferma e poi salta</span></td><td data-l="Correzione"><span>propagare la stima con l'odometria quando non ci sono pesi validi</span></td></tr>
+        <tr><td data-l="Tipo"><span><span class="tag">prestazioni</span></span></td><td data-l="Problema"><span>storie che crescono senza essere usate</span></td><td data-l="Dove"><span><a href="https://github.com/SamueleCardella/rfid_amcl/blob/59cfb87/src/rfid_amcl/particle.cpp#L69-L70">particle.cpp:69–70</a></span></td><td data-l="Effetto"><span>900 particelle × tag × campioni di <code>std::complex</code> allocati solo per leggere l'ultimo; mappa con chiave stringa per ogni particella</span></td><td data-l="Correzione"><span>tenere solo le somme correnti e indicizzare i tag con un intero</span></td></tr>
+        <tr><td data-l="Tipo"><span><span class="tag">prestazioni</span></span></td><td data-l="Problema"><span>numero di particelle fisso, mappa non usata</span></td><td data-l="Dove"><span><a href="https://github.com/SamueleCardella/rfid_amcl/blob/59cfb87/src/rfid_amcl/particle_filter.cpp#L71">particle_filter.cpp:71</a></span></td><td data-l="Effetto"><span>900 particelle anche quando la nuvola è già concentrata; particelle dentro gli scaffali mai scartate</span></td><td data-l="Correzione"><span>KLD-sampling tra min e max; peso nullo alle particelle in celle occupate</span></td></tr>
+      </tbody>
+    </table>
+  </div>
+</div></section>
+
+<section class="band rule"><div class="wrap cols">
+  <div>
+    <h2>Come eseguirlo in simulazione</h2>
+    <p>Nel container Docker del workspace, un terminale per comando:</p>
+<pre><code>col                                    # colcon build
+ros2 launch bcr_bot gazebo_headless.launch.py
+ros2 launch rfid_amcl_node rfid_localization_auto.launch.py
+rviz2</code></pre>
+    <p>La mappa è <code>src/data/worlds/0/map.yaml</code>; un'altra si passa con <code>map:=/percorso/map.yaml</code>. In RViz usa il frame fisso <code>map</code>, aggiungi il display Map con durability Transient Local e il MarkerArray <code>/rfid_amcl/particles</code>, poi dai la posa iniziale con 2D Pose Estimate: è questo messaggio ad avviare il filtro.</p>
+  </div>
+  <div>
+    <h2>Come misurare un miglioramento</h2>
+    <p>Registra posa stimata e posa vera nello stesso bag e confrontale con <code>plot_localization_error.py</code> nella radice del workspace:</p>
+<pre><code>ros2 bag record /odom/filtered /p3d_ground_truth</code></pre>
+    <p>Per un confronto onesto: stessa traiettoria registrata a ogni prova, odometria da encoder con deriva, rumore di fase realistico (0,1–0,2 rad) e almeno una porzione senza tag in vista, che oggi fa scattare il bug del ricampionamento a pesi nulli.</p>
+  </div>
+</div></section>
+</main>
+
+<footer class="band rule"><div class="wrap">
+  <p>Riferimenti: A. Motroni, A. Buffi, P. Nepa, B. Tellini, <em>Sensor-Fusion and Tracking Method for Indoor Vehicles With Low-Density UHF-RFID Tags</em>, IEEE Transactions on Instrumentation and Measurement, vol. 70, 2021, doi 10.1109/TIM.2020.3027926. A. Motroni et al., <em>A UHF-RFID Multi-Antenna Sensor Fusion Enables Item and Robot Localization</em>, IEEE Journal of Radio Frequency Identification, vol. 6, 2022.</p>
+  <p>La demo calcola l'eq. 14 del paper nel browser su una griglia di 81 × 81 particelle, con tag a quota 1,158 m e antenna a terra come nel simulatore.</p>
+</div></footer>
+
+<script>
+{
+const LAM=0.34,STEP=0.05,R=0.6,G=81;
+const TAGS=[{id:'T1',x:1.2,y:1.4,z:1.158},{id:'T2',x:2.0,y:-1.6,z:1.158}];
+const st={L:2,sig:0.01,model:'2d',nt:2};
+const $=id=>document.getElementById(id);
+const fmt=(v,d)=>v.toFixed(d).replace('.',',');
+let res=null;
+
+function rng(seed){let s=seed%2147483647;if(s<=0)s+=2147483646;return()=>{s=s*16807%2147483647;return s/2147483647}}
+function gauss(r){let u=r();if(u<1e-12)u=1e-12;return Math.sqrt(-2*Math.log(u))*Math.cos(2*Math.PI*r())}
+function samples(){const n=Math.round(st.L/STEP)+1;const xs=new Float64Array(n);for(let k=0;k<n;k++)xs[k]=k*STEP;return xs}
+function measured(xs,t,seed){const r=rng(seed);const out=new Float64Array(xs.length);let p0=0;for(let k=0;k<xs.length;k++){const d=Math.hypot(xs[k]-t.x,t.y,t.z);const ph=4*Math.PI*d/LAM+st.sig*gauss(r);if(k===0)p0=ph;out[k]=ph-p0}return out}
+function phaseC(xs,dm,t,dx,dy,walk){const n=xs.length;const z=st.model==='3d'?t.z:0;let re=0,im=0,c0=0;const pts=walk?[[0,0]]:null;for(let k=0;k<n;k++){const d=Math.hypot(xs[k]+dx-t.x,dy-t.y,z);const pc=4*Math.PI*d/LAM;if(k===0)c0=pc;const a=dm[k]-(pc-c0);re+=Math.cos(a);im+=Math.sin(a);if(walk)pts.push([re/n,im/n])}return walk?pts:Math.hypot(re,im)/n}
+function compute(){const xs=samples();const tags=TAGS.slice(0,st.nt);const meas=tags.map((t,i)=>measured(xs,t,11+i*7));const C=new Float32Array(G*G);let best=-1,bi=0;for(let r=0;r<G;r++){const dy=R-2*R*r/(G-1);for(let c=0;c<G;c++){const dx=-R+2*R*c/(G-1);let s=0;for(let i=0;i<tags.length;i++)s+=phaseC(xs,meas[i],tags[i],dx,dy,false);s/=tags.length;C[r*G+c]=s;if(s>best){best=s;bi=r*G+c}}}
+  const bx=-R+2*R*(bi%G)/(G-1),by=R-2*R*Math.floor(bi/G)/(G-1);
+  const w0=phaseC(xs,meas[0],tags[0],0,0,true),w1=phaseC(xs,meas[0],tags[0],0.10,0,true);
+  res={C,best,bx,by,w0,w1};}
+
+function rgb(id){const m=getComputedStyle($(id)).color.match(/[\d.]+/g)||[0,0,0];return m.slice(0,3).map(Number)}
+const MINT=[184,245,208];
+function ramp(v,bg,ink){const a=v<.55?bg:MINT,b=v<.55?MINT:ink,t=v<.55?v/.55:(v-.55)/.45;return[0,1,2].map(i=>Math.round(a[i]+(b[i]-a[i])*t))}
+
+function drawHM(){if(!res)return;const cv=$('hm'),box=$('hmBox');const W=box.clientWidth,H=box.clientHeight;if(!W||!H)return;const dpr=window.devicePixelRatio||1;cv.width=Math.round(W*dpr);cv.height=Math.round(H*dpr);const g=cv.getContext('2d');g.setTransform(dpr,0,0,dpr,0,0);g.clearRect(0,0,W,H);
+  const bg=rgb('pBg'),ink=rgb('pInk'),mut=rgb('pMut');const inkS=`rgb(${ink})`,mutS=`rgb(${mut})`,bgS=`rgb(${bg})`;
+  const m={l:52,r:10,t:8,b:44};const S=Math.min(W-m.l-m.r,H-m.t-m.b);const x0=m.l+(W-m.l-m.r-S)/2,y0=m.t;
+  const off=document.createElement('canvas');off.width=G;off.height=G;const og=off.getContext('2d');const img=og.createImageData(G,G);
+  for(let i=0;i<G*G;i++){const c=ramp(Math.max(0,Math.min(1,res.C[i])),bg,ink);img.data[i*4]=c[0];img.data[i*4+1]=c[1];img.data[i*4+2]=c[2];img.data[i*4+3]=255}
+  og.putImageData(img,0,0);g.imageSmoothingEnabled=true;g.drawImage(off,x0,y0,S,S);
+  g.strokeStyle=inkS;g.lineWidth=1;g.strokeRect(x0+.5,y0+.5,S-1,S-1);
+  const X=v=>x0+(v+R)/(2*R)*S,Y=v=>y0+(R-v)/(2*R)*S;
+  g.fillStyle=inkS;g.font='13px Inter,system-ui,sans-serif';g.textAlign='center';g.textBaseline='top';
+  const ticks=S<300?[-60,0,60]:[-60,-30,0,30,60];
+  ticks.forEach(t=>{const px=X(t/100);g.fillRect(px,y0+S,1,5);g.fillText(String(t).replace('-','−'),px,y0+S+8)});
+  g.textAlign='right';g.textBaseline='middle';ticks.forEach(t=>{const py=Y(t/100);g.fillRect(x0-5,py,5,1);g.fillText(String(t).replace('-','−'),x0-8,py)});
+  g.textAlign='center';g.textBaseline='alphabetic';g.fillText('Δx della partenza [cm]',x0+S/2,y0+S+40);
+  g.save();g.translate(14,y0+S/2);g.rotate(-Math.PI/2);g.textBaseline='middle';g.fillText('Δy [cm]',0,0);g.restore();
+  g.setLineDash([4,4]);g.strokeStyle=inkS;g.lineWidth=1.2;g.beginPath();g.moveTo(X(0),y0+6);g.lineTo(X(0),y0+S-6);g.moveTo(x0+6,Y(0));g.lineTo(x0+S-6,Y(0));g.stroke();g.setLineDash([]);
+  const px=X(res.bx),py=Y(res.by);g.lineWidth=5;g.strokeStyle=bgS;g.beginPath();g.arc(px,py,11,0,7);g.stroke();g.lineWidth=2.2;g.strokeStyle=inkS;g.beginPath();g.arc(px,py,11,0,7);g.stroke();
+  const err=Math.hypot(res.bx,res.by)*100;
+  g.font='600 13px Inter,system-ui,sans-serif';g.textAlign=px>x0+S*.6?'right':'left';g.textBaseline='bottom';const lx=px+(g.textAlign==='left'?16:-16),ly=py-12;
+  g.lineWidth=4;g.strokeStyle=bgS;g.strokeText('picco',lx,ly);g.fillStyle=inkS;g.fillText('picco',lx,ly);
+  $('err').textContent=Math.round(err)+' cm';$('cmax').textContent=fmt(res.best,2);}
+
+function drawScene(){const box=$('scene'),svg=box.querySelector('svg');const W=box.clientWidth,H=box.clientHeight;if(!W||!H)return;
+  const wx0=-0.3,wx1=3.2,wy0=-1.85,wy1=1.7;const k=Math.min((W-24)/(wx1-wx0),(H-8)/(wy1-wy0));const ox=(W-(wx1-wx0)*k)/2,oy=(H-(wy1-wy0)*k)/2;
+  const X=x=>ox+(x-wx0)*k,Y=y=>oy+(wy1-y)*k;let s='';
+  s+=`<defs><marker id="sa" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>`;
+  s+=`<line x1="${X(0)}" y1="${Y(0)}" x2="${X(st.L)}" y2="${Y(0)}" stroke="currentColor" stroke-width="3" marker-end="url(#sa)"/>`;
+  for(let x=0;x<=st.L+1e-9;x+=0.25)s+=`<circle cx="${X(x)}" cy="${Y(0)}" r="2.2" fill="currentColor"/>`;
+  s+=`<circle cx="${X(0)}" cy="${Y(0)}" r="8" fill="none" stroke="currentColor" stroke-width="2"/>`;
+  s+=`<text x="${X(0)}" y="${Y(0)+24}" text-anchor="middle" font-size="13" fill="currentColor">partenza</text>`;
+  s+=`<text x="${X(st.L)}" y="${Y(0)+24}" text-anchor="end" font-size="13" fill="currentColor">${fmt(st.L,2)} m</text>`;
+  TAGS.forEach((t,i)=>{const on=i<st.nt;const tx=X(t.x),ty=Y(t.y);s+=`<g opacity="${on?1:.3}"><rect x="${tx-6}" y="${ty-6}" width="12" height="12" fill="currentColor"/><text x="${tx+12}" y="${ty+5}" font-size="13" font-weight="600" fill="currentColor">${t.id}, quota ${fmt(t.z,2)} m</text></g>`});
+  svg.setAttribute('viewBox',`0 0 ${W} ${H}`);svg.innerHTML=s;}
+
+function drawWalk(id,pts){const box=$(id),svg=box.querySelector('svg');const W=box.clientWidth,H=box.clientHeight;if(!W||!H)return;const r=Math.min(W,H)/2-14,cx=W/2,cy=H/2;
+  const last=pts[pts.length-1];const C=Math.hypot(last[0],last[1]);
+  let s=`<defs><marker id="${id}a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>`;
+  s+=`<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="currentColor" stroke-opacity=".35"/>`;
+  s+=`<line x1="${cx-r}" y1="${cy}" x2="${cx+r}" y2="${cy}" stroke="currentColor" stroke-opacity=".2"/><line x1="${cx}" y1="${cy-r}" x2="${cx}" y2="${cy+r}" stroke="currentColor" stroke-opacity=".2"/>`;
+  s+=`<polyline points="${pts.map(p=>(cx+p[0]*r).toFixed(1)+','+(cy-p[1]*r).toFixed(1)).join(' ')}" fill="none" stroke="currentColor" stroke-width="1.6"/>`;
+  if(C>0.02)s+=`<line x1="${cx}" y1="${cy}" x2="${cx+last[0]*r}" y2="${cy-last[1]*r}" stroke="#b8f5d0" stroke-width="7" stroke-linecap="round"/><line x1="${cx}" y1="${cy}" x2="${cx+last[0]*r}" y2="${cy-last[1]*r}" stroke="currentColor" stroke-width="2" marker-end="url(#${id}a)"/>`;
+  s+=`<circle cx="${cx+last[0]*r}" cy="${cy-last[1]*r}" r="4" fill="currentColor"/>`;
+  svg.setAttribute('viewBox',`0 0 ${W} ${H}`);svg.innerHTML=s;$(id+'c').textContent='C = '+fmt(C,2);}
+
+function drawTimeline(){const x0=170,x1=870;const X=m=>x0+(x1-x0)*m/2;let a='',t1='',t2='';
+  for(let m=0;m<=2.0001;m+=0.5)a+=`<text x="${X(m)}" y="208" text-anchor="middle">${fmt(m,1)}</text><line x1="${X(m)}" y1="186" x2="${X(m)}" y2="192" stroke="currentColor"/>`;
+  for(let m=0.28;m<=1.86;m+=0.06)t1+=`<rect x="${X(m)-1.5}" y="84" width="3" height="16"/>`;
+  for(let m=0.68;m<=1.98;m+=0.06){if(m>1.24&&m<1.3)continue;t2+=`<rect x="${X(m)-1.5}" y="130" width="3" height="16"/>`}
+  $('axis').innerHTML=a;$('t1row').innerHTML=t1;$('t2row').innerHTML=t2;}
+
+function drawAll(){drawHM();drawScene();if(res){drawWalk('w0',res.w0);drawWalk('w1',res.w1)}}
+function update(){compute();drawAll()}
+
+document.querySelectorAll('input[name=model]').forEach(e=>e.addEventListener('change',()=>{st.model=e.value;update()}));
+document.querySelectorAll('input[name=nt]').forEach(e=>e.addEventListener('change',()=>{st.nt=+e.value;update()}));
+$('lth').addEventListener('input',e=>{st.L=+e.target.value;$('lthO').textContent=fmt(st.L,2)+' m';update()});
+$('sig').addEventListener('input',e=>{st.sig=+e.target.value;$('sigO').textContent=fmt(st.sig,2)+' rad';update()});
+
+const ro=new ResizeObserver(()=>drawAll());['hmBox','scene','w0','w1'].forEach(id=>ro.observe($(id)));
+const mo=new MutationObserver(()=>drawAll());mo.observe(document.documentElement,{attributes:true,attributeFilter:['data-theme']});
+const mq=window.matchMedia('(prefers-color-scheme: dark)');if(mq.addEventListener)mq.addEventListener('change',()=>drawAll());
+if(document.fonts&&document.fonts.ready)document.fonts.ready.then(()=>drawAll());
+drawTimeline();update();
+}
+</script>
+</body>
+</html>

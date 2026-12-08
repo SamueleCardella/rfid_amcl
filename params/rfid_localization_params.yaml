@@ -3,13 +3,73 @@
     use_sim_time: true
     debug: true
     pub_odom_filtered: true
+    wavelength: 0.34
+    # The Gazebo plugin measures from the robot model origin, base_footprint,
+    # which in the simulation sits 0.056 m above the floor
+    antenna_x: 0.0
+    antenna_y: 0.0
+    antenna_z: 0.056
+    # The robot counts as stopped below these speeds, held for stationary_time
+    stationary_lin_vel: 0.01
+    stationary_ang_vel: 0.02
+    stationary_time: 0.3
     tag_array_topic: /rfid/tag_array
-    covx: 0.04
-    covy: 0.04
-    cova: 0.03
-    distance_threshold: 2.0
-    min_particles: 800
-    max_particles: 1000
+    # Particle count, adapted with KLD-sampling at every resampling
+    min_particles: 300
+    max_particles: 3000
+    # Initial cloud: standard deviations of the /initialpose covariance
+    # (RViz sends 0.5 m and 0.26 rad), never less than these [m, rad].
+    # With use_initial_pose_covariance false only these are used: better
+    # accuracy if the initial pose is right, no recovery if it is wrong
+    init_sigma_xy: 0.04
+    init_sigma_yaw: 0.03
+    use_initial_pose_covariance: true
+    # Measurement model: effective phase noise (sets how selective the
+    # weights are) and distance over which the phase history fades
+    phase_sigma: 0.3
+    # Soften the weights while the cloud is wide, by the phase error due to
+    # the spacing between particles
+    adaptive_kappa: true
+    # Over the first metres after /initialpose kappa grows from 0: the first
+    # resamplings cannot lock the cloud on a wrong phase cycle (0 disables)
+    kappa_warmup_distance: 2.0
+    memory_length: 2.0
+    rfid_sync_tolerance: 0.05
+    # Process noise, variance per metre / radian of motion:
+    # rotation var = alpha1*|dyaw| + alpha2*|dtrans|,
+    # translation var = alpha3*|dtrans| + alpha4*|dyaw|
+    alpha1: 0.001
+    alpha2: 0.0001
+    alpha3: 0.0002
+    alpha4: 0.00001
+    # Resample when Neff < resample_neff_ratio * N and the robot travelled at
+    # least resample_min_distance since the last resampling
+    resample_neff_ratio: 0.5
+    resample_min_distance: 0.0
+    # KLD-sampling: error bound, normal quantile (2.33 = 99%), bins [m, rad]
+    kld_err: 0.05
+    kld_z: 2.33
+    bin_size_xy: 0.1
+    bin_size_yaw: 0.1745
+    # Recovery: particles injected in a disc around the estimate when the
+    # fast average of the likelihood drops below the slow one. Off: in the
+    # tests on clean_01 the likelihood average depends on the spread of the
+    # cloud more than on being lost, and injection made results worse
+    recovery_alpha_slow: 0.001
+    recovery_alpha_fast: 0.1
+    max_injection_ratio: 0.0
+    injection_radius: 1.5
+    injection_yaw_sigma: 0.2
+    # Output: the published pose follows the odometry; the filter corrects
+    # map -> odom at most at these speeds, and not at all while stopped. A
+    # disagreement above snap_distance with an estimate std below snap_max_std
+    # is corrected at once (relocalization)
+    max_correction_lin: 0.1
+    max_correction_ang: 0.1
+    snap_distance: 0.5
+    snap_max_std: 0.15
+    # false: publish the filter estimate as it is (for comparisons)
+    smooth_output: true
     tag_numbers: 14
     tag_0: 
       id: "01"
@@ -29,7 +89,7 @@
     tag_3: 
       id: "04"
       x: 2.758
-      y: 0.154
+      y: 0.164
       z: 1.158
     tag_4: 
       id: "05"

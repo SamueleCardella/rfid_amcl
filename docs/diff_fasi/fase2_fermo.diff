@@ -1,0 +1,417 @@
+diff -ruN phase1_bugfix/include/rfid_amcl/base_motion_model.h phase2_stationary_final/include/rfid_amcl/base_motion_model.h
+--- phase1_bugfix/include/rfid_amcl/base_motion_model.h	2026-12-08 14:53:54.155774993 +0100
++++ phase2_stationary_final/include/rfid_amcl/base_motion_model.h	2026-12-08 15:17:22.238886198 +0100
+@@ -6,11 +6,22 @@
+ 
+ class BaseMotionModel {
+ protected:
++    // Last increment to apply to the particles, in the robot frame
+     geometry_msgs::msg::PoseStamped m_localDistance;
+     std::shared_ptr<geometry_msgs::msg::TransformStamped> m_mapToBlTf;
+     double m_currentTime;
+     double m_travelledDistance;
+     bool m_initialized;
++
++    // Standstill detection: the robot is stopped when linear and angular speed
++    // stay below the thresholds for m_stationaryTime seconds, and moves again
++    // as soon as one of them is exceeded.
++    double m_stationaryLinVel = 0.01;
++    double m_stationaryAngVel = 0.02;
++    double m_stationaryTime = 0.3;
++    double m_belowSince = -1.0;
++    bool m_stationary = false;
++
+ public:
+     BaseMotionModel(double currentTime, 
+                     std::shared_ptr<geometry_msgs::msg::TransformStamped> mapToBlTf){
+@@ -18,6 +29,7 @@
+         m_travelledDistance = 0;
+         m_initialized = false;
+         m_mapToBlTf = mapToBlTf;
++        resetDistance();
+     };
+ 
+     virtual ~BaseMotionModel() = default;
+@@ -30,21 +42,34 @@
+         return m_travelledDistance;
+     }
+ 
++    bool isStationary() const {
++        return m_stationary;
++    }
++
++    void setStationaryThresholds(double linVel, double angVel, double time) {
++        m_stationaryLinVel = linVel;
++        m_stationaryAngVel = angVel;
++        m_stationaryTime = time;
++    }
++
+     void resetDistance() {
+-        m_localDistance.pose.position.x = 0.0;
+-        m_localDistance.pose.position.y = 0.0;
+-        m_localDistance.pose.orientation.z = 0.0;
++        m_localDistance.pose = geometry_msgs::msg::Pose();
+         m_localDistance.pose.orientation.w = 1.0;
+         m_travelledDistance = 0.0;
+     }
+ 
+-    // Forget the last odometry time: the next message only sets the time
+-    // reference, so the first dt never mixes clocks.
++    // Forget the last odometry message: the next one only sets the reference,
++    // so the first increment never mixes clocks or frames. The robot counts as
++    // stopped until the first motion: leaving that state is immediate, while
++    // entering it takes m_stationaryTime, during which still readings would
++    // be accepted.
+     void reset() {
+         resetDistance();
+         m_initialized = false;
++        m_belowSince = -1.0;
++        m_stationary = true;
+     }
+ 
++    // Returns true when the particles must be moved by getLocalDistance()
+     virtual bool updateMotionModelOdometry(std::shared_ptr<nav_msgs::msg::Odometry> odom) = 0;
+ };
+-
+diff -ruN phase1_bugfix/include/rfid_amcl/differential_motion_model.h phase2_stationary_final/include/rfid_amcl/differential_motion_model.h
+--- phase1_bugfix/include/rfid_amcl/differential_motion_model.h	2026-12-08 14:53:54.155825890 +0100
++++ phase2_stationary_final/include/rfid_amcl/differential_motion_model.h	2026-12-08 15:17:22.238921834 +0100
+@@ -4,7 +4,11 @@
+ 
+ class DifferentialMotionModel : public BaseMotionModel {
+ private:
+-    
++    // Odometry pose of the previous message, for the speed estimate
++    double m_lastX = 0.0, m_lastY = 0.0, m_lastYaw = 0.0;
++    // Odometry pose last applied to the particles
++    double m_refX = 0.0, m_refY = 0.0, m_refYaw = 0.0;
++
+ public:
+     DifferentialMotionModel(double currentTime, 
+         std::shared_ptr<geometry_msgs::msg::TransformStamped> mapToBlTf);
+diff -ruN phase1_bugfix/include/rfid_amcl/particle_filter.h phase2_stationary_final/include/rfid_amcl/particle_filter.h
+--- phase1_bugfix/include/rfid_amcl/particle_filter.h	2026-12-08 14:53:54.155554390 +0100
++++ phase2_stationary_final/include/rfid_amcl/particle_filter.h	2026-12-08 15:17:22.238750174 +0100
+@@ -60,6 +60,10 @@
+ 
+     void stop();
+ 
++    void setStationaryThresholds(double linVel, double angVel, double time);
++
++    bool isStationary() const { return m_motionModel->isStationary(); }
++
+     geometry_msgs::msg::Pose getBestParticlePose(); 
+     // void set
+ 
+diff -ruN phase1_bugfix/include/rfid_amcl/particle.h phase2_stationary_final/include/rfid_amcl/particle.h
+--- phase1_bugfix/include/rfid_amcl/particle.h	2026-12-08 14:53:54.155605481 +0100
++++ phase2_stationary_final/include/rfid_amcl/particle.h	2026-12-08 15:17:22.238784344 +0100
+@@ -4,6 +4,7 @@
+ #include "nav_msgs/msg/odometry.hpp"
+ #include "rfid_tags_info.h"
+ #include "rfid_tag_phase.h"
++#include "pose_utils.h"
+ #include <complex>
+ #include <vector>
+ #include <unordered_map>
+@@ -21,10 +22,6 @@
+     double C = 0.0;
+ };
+ 
+-// Apply a displacement expressed in the robot frame to a planar pose.
+-void applyLocalDelta(geometry_msgs::msg::Pose& pose, const geometry_msgs::msg::Pose& delta);
+-
+-double yawFromQuaternion(const geometry_msgs::msg::Quaternion& q);
+ 
+ class Particle {
+ private:
+diff -ruN phase1_bugfix/include/rfid_amcl/pose_utils.h phase2_stationary_final/include/rfid_amcl/pose_utils.h
+--- phase1_bugfix/include/rfid_amcl/pose_utils.h	1970-01-01 01:00:00.000000000 +0100
++++ phase2_stationary_final/include/rfid_amcl/pose_utils.h	2026-12-08 15:17:22.239002016 +0100
+@@ -0,0 +1,28 @@
++#pragma once
++#include "geometry_msgs/msg/pose.hpp"
++#include <cmath>
++
++inline double wrapAngle(double a) {
++    return std::atan2(std::sin(a), std::cos(a));
++}
++
++inline double yawFromQuaternion(const geometry_msgs::msg::Quaternion& q) {
++    double siny = 2.0 * (q.w * q.z + q.x * q.y);
++    double cosy = 1.0 - 2.0 * (q.y * q.y + q.z * q.z);
++    return std::atan2(siny, cosy);
++}
++
++inline void setPlanarYaw(geometry_msgs::msg::Pose& pose, double yaw) {
++    pose.orientation.x = 0.0;
++    pose.orientation.y = 0.0;
++    pose.orientation.z = std::sin(yaw / 2.0);
++    pose.orientation.w = std::cos(yaw / 2.0);
++}
++
++// Apply a displacement expressed in the robot frame to a planar pose.
++inline void applyLocalDelta(geometry_msgs::msg::Pose& pose, const geometry_msgs::msg::Pose& delta) {
++    double yaw = yawFromQuaternion(pose.orientation);
++    pose.position.x += delta.position.x * std::cos(yaw) - delta.position.y * std::sin(yaw);
++    pose.position.y += delta.position.x * std::sin(yaw) + delta.position.y * std::cos(yaw);
++    setPlanarYaw(pose, yaw + yawFromQuaternion(delta.orientation));
++}
+diff -ruN phase1_bugfix/params/rfid_localization_params.yaml phase2_stationary_final/params/rfid_localization_params.yaml
+--- phase1_bugfix/params/rfid_localization_params.yaml	2026-12-08 14:53:54.156287984 +0100
++++ phase2_stationary_final/params/rfid_localization_params.yaml	2026-12-08 15:17:22.239271402 +0100
+@@ -8,6 +8,10 @@
+     antenna_x: 0.0
+     antenna_y: 0.0
+     antenna_z: 0.0
++    # The robot counts as stopped below these speeds, held for stationary_time
++    stationary_lin_vel: 0.01
++    stationary_ang_vel: 0.02
++    stationary_time: 0.3
+     tag_array_topic: /rfid/tag_array
+     covx: 0.04
+     covy: 0.04
+diff -ruN phase1_bugfix/scripts/benchmark_replay.py phase2_stationary_final/scripts/benchmark_replay.py
+--- phase1_bugfix/scripts/benchmark_replay.py	2026-12-08 14:53:54.156734251 +0100
++++ phase2_stationary_final/scripts/benchmark_replay.py	2026-12-08 15:17:22.239597221 +0100
+@@ -11,6 +11,7 @@
+   jump_max/p99     largest step of the published pose beyond the true
+                    motion between two consecutive outputs (jumps)
+   still_std        position std of the output while the robot stands still
++                   (no translation and no rotation)
+   n_part           particle count range, read from the node log
+ 
+ Usage (inside the container, workspace sourced):
+@@ -40,6 +41,7 @@
+ ERR_DIR = math.radians(30.0)
+ YAW_ERR = 0.1           # rad, applied when the position error is > 0
+ STILL_SPEED = 0.005     # m/s
++STILL_TURN = 0.01       # rad/s
+ STILL_MIN = 3.0         # s
+ 
+ 
+@@ -139,12 +141,14 @@
+     step_true = np.diff(g[:, 0:2], axis=0)
+     jump = np.hypot(*(step_est - step_true).T)
+ 
+-    speed = np.concatenate([[0.0], seg / np.maximum(np.diff(tr[:, 0]), 1e-6)])
++    dt_tr = np.maximum(np.diff(tr[:, 0]), 1e-6)
++    speed = np.concatenate([[0.0], seg / dt_tr])
++    turn = np.concatenate([[0.0], np.abs(wrap(np.diff(tr[:, 3]))) / dt_tr])
+     still_std = 0.0
+     still_range = 0.0
+     start = None
+     for i in range(len(tr)):
+-        moving = speed[i] > STILL_SPEED
++        moving = speed[i] > STILL_SPEED or turn[i] > STILL_TURN
+         if not moving and start is None:
+             start = tr[i, 0]
+         if (moving or i == len(tr) - 1) and start is not None:
+@@ -169,7 +173,8 @@
+         'still_range': round(still_range, 4),
+         'n_part': [min(counts), max(counts)] if counts else None,
+         'series': {'t': (e[:, 0] - t_init).tolist(), 'pos_err': pos_err.tolist(),
+-                   'yaw_err': yaw_err.tolist(), 'arc': arc_at.tolist()},
++                   'yaw_err': yaw_err.tolist(), 'arc': arc_at.tolist(),
++                   'est_xyyaw': e[:, 1:].tolist(), 'truth_xyyaw': g.tolist()},
+     }
+ 
+ 
+diff -ruN phase1_bugfix/src/rfid_amcl/differential_motion_model.cpp phase2_stationary_final/src/rfid_amcl/differential_motion_model.cpp
+--- phase1_bugfix/src/rfid_amcl/differential_motion_model.cpp	2026-12-08 14:53:54.155290352 +0100
++++ phase2_stationary_final/src/rfid_amcl/differential_motion_model.cpp	2026-12-08 15:17:22.238569997 +0100
+@@ -1,7 +1,6 @@
+ #include "rfid_amcl/differential_motion_model.h"
+-#include <tf2_geometry_msgs/tf2_geometry_msgs.h>
++#include "rfid_amcl/pose_utils.h"
+ #include <cmath>
+-#include <iostream>
+ 
+ DifferentialMotionModel::DifferentialMotionModel(double currentTime, 
+                     std::shared_ptr<geometry_msgs::msg::TransformStamped> mapToBlTf) : BaseMotionModel(currentTime, mapToBlTf) {
+@@ -9,32 +8,65 @@
+ }
+ 
+ bool DifferentialMotionModel::updateMotionModelOdometry(std::shared_ptr<nav_msgs::msg::Odometry> odom) {
+-    bool retVal = true;
+-    auto new_time = odom->header.stamp.sec + odom->header.stamp.nanosec * 1e-9;
++    double newTime = odom->header.stamp.sec + odom->header.stamp.nanosec * 1e-9;
++    double x = odom->pose.pose.position.x;
++    double y = odom->pose.pose.position.y;
++    double yaw = yawFromQuaternion(odom->pose.pose.orientation);
++
+     if(!m_initialized) {
+-        // First message after a reset: only set the time reference
+-        m_currentTime = new_time;
++        // First message after a reset: only set the references
++        m_currentTime = newTime;
++        m_lastX = m_refX = x;
++        m_lastY = m_refY = y;
++        m_lastYaw = m_refYaw = yaw;
+         m_initialized = true;
++        m_belowSince = newTime;
+         resetDistance();
+         return false;
+     }
+-    double time_difference = new_time - m_currentTime;
+-    if(time_difference <= 0.0) {
++    double dt = newTime - m_currentTime;
++    if(dt <= 0.0) {
+         // Out of order or repeated message
+         return false;
+     }
+-    double deltaYaw = odom->twist.twist.angular.z * time_difference;
+-    double deltaX = odom->twist.twist.linear.x * time_difference;
+-    double deltaY = odom->twist.twist.linear.y * time_difference;
+-    m_localDistance.pose.position.x = deltaX;
+-    m_localDistance.pose.position.y = deltaY;
+-    m_localDistance.pose.orientation.w = cos(deltaYaw / 2.0);
+-    m_localDistance.pose.orientation.z = sin(deltaYaw / 2.0);
+-    m_travelledDistance += sqrt(deltaX * deltaX + deltaY * deltaY);m_currentTime = new_time;
+-    if(fabs(odom->twist.twist.linear.x) <= 0.001 && 
+-       fabs(odom->twist.twist.linear.y) <= 0.001 && 
+-       fabs(odom->twist.twist.angular.z) <= 0.001) {
+-        retVal = false;
++
++    // Speed from consecutive odometry poses: the twist of the simulator is
++    // noisier than its pose and would wake the filter up while stopped
++    double linVel = std::hypot(x - m_lastX, y - m_lastY) / dt;
++    double angVel = std::fabs(wrapAngle(yaw - m_lastYaw)) / dt;
++    m_lastX = x;
++    m_lastY = y;
++    m_lastYaw = yaw;
++    m_currentTime = newTime;
++
++    if(linVel < m_stationaryLinVel && angVel < m_stationaryAngVel) {
++        if(m_belowSince < 0.0) {
++            m_belowSince = newTime;
++        }
++        if(newTime - m_belowSince >= m_stationaryTime) {
++            m_stationary = true;
++        }
++    } else {
++        m_belowSince = -1.0;
++        m_stationary = false;
+     }
+-    return retVal;
+-}
+\ No newline at end of file
++    if(m_stationary) {
++        // The reference pose is kept: any creep while stopped is applied
++        // in one go when the robot moves again
++        return false;
++    }
++
++    // Increment since the last applied pose, in the frame of that pose
++    double dx = x - m_refX;
++    double dy = y - m_refY;
++    double c = std::cos(m_refYaw);
++    double s = std::sin(m_refYaw);
++    m_localDistance.pose.position.x = c * dx + s * dy;
++    m_localDistance.pose.position.y = -s * dx + c * dy;
++    setPlanarYaw(m_localDistance.pose, wrapAngle(yaw - m_refYaw));
++    m_travelledDistance += std::hypot(dx, dy);
++    m_refX = x;
++    m_refY = y;
++    m_refYaw = yaw;
++    return true;
++}
+diff -ruN phase1_bugfix/src/rfid_amcl/particle.cpp phase2_stationary_final/src/rfid_amcl/particle.cpp
+--- phase1_bugfix/src/rfid_amcl/particle.cpp	2026-12-08 14:53:54.155219822 +0100
++++ phase2_stationary_final/src/rfid_amcl/particle.cpp	2026-12-08 15:17:22.238529567 +0100
+@@ -19,10 +19,7 @@
+     m_startingPose.position.x += d_x(gen);
+     m_startingPose.position.y += d_y(gen);
+     double newYaw = yawFromQuaternion(m_startingPose.orientation) + d_yaw(gen);
+-    m_startingPose.orientation.x = 0.0;
+-    m_startingPose.orientation.y = 0.0;
+-    m_startingPose.orientation.w = std::cos(newYaw / 2.0);
+-    m_startingPose.orientation.z = std::sin(newYaw / 2.0);
++    setPlanarYaw(m_startingPose, newYaw);
+     m_currentPose = m_startingPose;
+     m_pcPhasors.clear();
+     m_likelihood = 0.0;
+@@ -111,21 +108,3 @@
+ void Particle::updatePcPose(const geometry_msgs::msg::Pose& poseUpdate) {
+     applyLocalDelta(m_currentPose, poseUpdate);
+ }
+-
+-double yawFromQuaternion(const geometry_msgs::msg::Quaternion& q) {
+-    double siny = 2.0 * (q.w * q.z + q.x * q.y);
+-    double cosy = 1.0 - 2.0 * (q.y * q.y + q.z * q.z);
+-    return std::atan2(siny, cosy);
+-}
+-
+-void applyLocalDelta(geometry_msgs::msg::Pose& pose, const geometry_msgs::msg::Pose& delta) {
+-    // Rotate the displacement by the current heading and add it
+-    double yaw = yawFromQuaternion(pose.orientation);
+-    pose.position.x += delta.position.x * std::cos(yaw) - delta.position.y * std::sin(yaw);
+-    pose.position.y += delta.position.x * std::sin(yaw) + delta.position.y * std::cos(yaw);
+-    double newYaw = yaw + 2.0 * std::atan2(delta.orientation.z, delta.orientation.w);
+-    pose.orientation.x = 0.0;
+-    pose.orientation.y = 0.0;
+-    pose.orientation.w = std::cos(newYaw / 2.0);
+-    pose.orientation.z = std::sin(newYaw / 2.0);
+-}
+diff -ruN phase1_bugfix/src/rfid_amcl/particle_filter.cpp phase2_stationary_final/src/rfid_amcl/particle_filter.cpp
+--- phase1_bugfix/src/rfid_amcl/particle_filter.cpp	2026-12-08 14:53:54.155154976 +0100
++++ phase2_stationary_final/src/rfid_amcl/particle_filter.cpp	2026-12-08 15:17:22.238482930 +0100
+@@ -40,10 +40,11 @@
+ 
+ void ParticleFilter::odomUpdate(const std::shared_ptr<nav_msgs::msg::Odometry>& odomUpdate) {
+     if(m_running) {    
++        // Latest odometry, used as time reference for the RFID readings
++        m_currentOdom = odomUpdate;
+         if(!m_motionModel->updateMotionModelOdometry(odomUpdate)) {
+-            return; // No significant movement detected
++            return; // First message, or robot stopped
+         }
+-        m_currentOdom = odomUpdate;
+         const auto& delta = m_motionModel->getLocalDistance().pose;
+         for(auto& particle : m_particles) {
+             particle.updatePcPose(delta);
+@@ -82,6 +83,10 @@
+     m_running = true;
+ }
+ 
++void ParticleFilter::setStationaryThresholds(double linVel, double angVel, double time) {
++    m_motionModel->setStationaryThresholds(linVel, angVel, time);
++}
++
+ void ParticleFilter::stop() {
+     m_running = false;
+ }
+@@ -190,7 +195,8 @@
+     bool retVal = false;
+     auto odomTime = m_currentOdom->header.stamp.sec + m_currentOdom->header.stamp.nanosec / 1e9;
+     auto tagTime = m_currentRfidTagArray->header.stamp.sec + m_currentRfidTagArray->header.stamp.nanosec / 1e9;
+-    if(fabs(tagTime - odomTime) < m_validPhaseTh) {
++    // Readings taken while stopped carry no geometric information: skip them
++    if(!m_motionModel->isStationary() && fabs(tagTime - odomTime) < m_validPhaseTh) {
+         retVal = true;
+     }
+     return retVal;
+diff -ruN phase1_bugfix/src/rfid_amcl/rfid_amcl_node.cpp phase2_stationary_final/src/rfid_amcl/rfid_amcl_node.cpp
+--- phase1_bugfix/src/rfid_amcl/rfid_amcl_node.cpp	2026-12-08 14:53:54.155350228 +0100
++++ phase2_stationary_final/src/rfid_amcl/rfid_amcl_node.cpp	2026-12-08 15:17:22.238623826 +0100
+@@ -33,6 +33,10 @@
+     this->declare_parameter<double>("antenna_z", 0.0);
+     // 0 draws a random seed; any other value makes runs repeatable
+     this->declare_parameter<int>("random_seed", 0);
++    // Standstill detection on the odometry pose
++    this->declare_parameter<double>("stationary_lin_vel", 0.01);
++    this->declare_parameter<double>("stationary_ang_vel", 0.02);
++    this->declare_parameter<double>("stationary_time", 0.3);
+ 
+     // Get parameters
+     double covx = this->get_parameter("covx").as_double();
+@@ -93,6 +97,9 @@
+                           tagInfo,
+                           m_currentMapToBl,
+                           static_cast<unsigned int>(this->get_parameter("random_seed").as_int()));
++    m_particleFilter.setStationaryThresholds(this->get_parameter("stationary_lin_vel").as_double(),
++                                             this->get_parameter("stationary_ang_vel").as_double(),
++                                             this->get_parameter("stationary_time").as_double());
+ 
+     // Create a timer to call the step function periodically
+     this->declare_parameter<double>("step_frequency", 10.0);
